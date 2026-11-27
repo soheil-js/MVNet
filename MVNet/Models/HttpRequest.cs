@@ -15,7 +15,12 @@ namespace MVNet
         public bool AbsoluteUriInFirstLine { get; set; } = false;
 
         /// <summary>
-        /// The HTTP version to use.
+        /// The HTTP version to use. Defaults to 1.1.
+        /// <para>
+        /// Set it to <c>2.0</c> (<see cref="HttpVersion.Version20"/>) to use HTTP/2. How the final protocol
+        /// is chosen depends on <see cref="HttpClient.VersionPolicy"/>: with the default policy
+        /// the client offers HTTP/2 via ALPN and falls back to HTTP/1.1 if the server does not support it.
+        /// </para>
         /// </summary>
         public Version Version { get; set; } = new(1, 1);
 
@@ -100,10 +105,12 @@ namespace MVNet
         // GET /resource HTTP/1.1
         private string BuildFirstLine()
         {
-            if (Version >= new Version(2, 0))
-                throw new Exception($"HTTP/{Version.Major}.{Version.Minor} not supported yet");
+            // The HTTP/1.x wire format only knows 1.0 and 1.1. A request that asked for a newer
+            // version but ended up on HTTP/1.1 (e.g. the server did not select h2 via ALPN)
+            // is serialized as HTTP/1.1.
+            var wireVersion = Version.Major >= 2 ? new Version(1, 1) : Version;
 
-            return $"{Method.Method} {(AbsoluteUriInFirstLine ? Uri.AbsoluteUri : Uri.PathAndQuery)} HTTP/{Version}{newLine}";
+            return $"{Method.Method} {(AbsoluteUriInFirstLine ? Uri.AbsoluteUri : Uri.PathAndQuery)} HTTP/{wireVersion}{newLine}";
         }
 
         // Builds the headers, for example
@@ -114,16 +121,43 @@ namespace MVNet
             // NOTE: Do not use AppendLine because it appends \n instead of \r\n
             // on Unix-like systems.
             var sb = new StringBuilder();
+
+            foreach (var header in CollectHeaders(addConnectionClose: true))
+            {
+                sb.Append(header.Key)
+                  .Append(": ")
+                  .Append(header.Value)
+                  .Append(newLine);
+            }
+
+            // Write the final blank line after all headers
+            sb.Append(newLine);
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Collects every header that has to be sent with this request (Host, user headers, cookies and
+        /// content headers), independently of the protocol that will serialize them.
+        /// Empty values are skipped. Protocol handlers are responsible for the final encoding
+        /// (HTTP/1.1 text lines, HTTP/2 HPACK, ...).
+        /// </summary>
+        /// <param name="addConnectionClose">
+        /// Adds <c>Connection: Close</c> when no Connection header was set. Only meaningful for HTTP/1.x.
+        /// </param>
+        internal List<KeyValuePair<string, string>> CollectHeaders(bool addConnectionClose)
+        {
             var finalHeaders = new List<KeyValuePair<string, string>>();
 
             // Add the Host header if not already provided
+            // (Authority includes the port only when it is not the default one for the scheme)
             if (!HeaderExists("Host", out _))
             {
-                finalHeaders.Add("Host", Uri.Host);
+                finalHeaders.Add("Host", Uri.Authority);
             }
 
             // If there is no Connection header, add it
-            if (!HeaderExists("Connection", out var connectionHeaderName))
+            if (addConnectionClose && !HeaderExists("Connection", out _))
             {
                 finalHeaders.Add("Connection", "Close");
             }
@@ -178,19 +212,21 @@ namespace MVNet
                 }
             }
 
-            // Write all non-empty headers to the StringBuilder
-            foreach (var header in finalHeaders.Where(h => !string.IsNullOrEmpty(h.Value)))
+            finalHeaders.RemoveAll(h => string.IsNullOrEmpty(h.Value));
+            return finalHeaders;
+        }
+
+        /// <summary>
+        /// Reads the body of this request, or returns null if there is none.
+        /// </summary>
+        internal async Task<byte[]?> GetBodyBytesAsync(CancellationToken cancellationToken = default)
+        {
+            if (Content == null)
             {
-                sb.Append(header.Key)
-                  .Append(": ")
-                  .Append(header.Value)
-                  .Append(newLine);
+                return null;
             }
 
-            // Write the final blank line after all headers
-            sb.Append(newLine);
-
-            return sb.ToString();
+            return await Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>

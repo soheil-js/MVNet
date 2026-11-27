@@ -1,9 +1,8 @@
-﻿using System.Net;
-using System.Text;
-using System.Buffers;
+﻿using System.Buffers;
 using System.IO.Pipelines;
-using System.IO.Compression;
+using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace MVNet
 {
@@ -461,18 +460,6 @@ namespace MVNet
             return chunkedDecoder.DecodedStream;
         }
 
-        private Stream GetZipStream(Stream stream)
-        {
-            var contentEncoding = GetContentEncoding().ToLower();
-            stream.Seek(0, SeekOrigin.Begin);
-            return contentEncoding switch
-            {
-                "gzip" => new GZipStream(stream, CompressionMode.Decompress, false),
-                "deflate" => new DeflateStream(stream, CompressionMode.Decompress, false),
-                "br" => new BrotliStream(stream, CompressionMode.Decompress, false),
-                "utf-8" => stream,
-                _ => throw new InvalidOperationException($"'{contentEncoding}' not supported encoding format"),
-            };
-        }
+        private Stream GetZipStream(Stream stream) => ContentDecoder.Decompress(stream, GetContentEncoding());
     }
 }

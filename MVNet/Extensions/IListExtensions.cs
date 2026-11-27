@@ -1,6 +1,4 @@
-﻿using System.Collections.Generic;
-
-namespace MVNet
+﻿namespace MVNet
 {
     static internal class IListExtensions
     {

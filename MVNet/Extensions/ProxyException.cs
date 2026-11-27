@@ -1,6 +1,4 @@
-﻿using System;
-
-namespace MVNet
+﻿namespace MVNet
 {
     /// <summary>
     /// Represents errors that occur during proxy execution.

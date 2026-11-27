@@ -33,7 +33,7 @@ namespace MVNet
         /// <exception cref="ArgumentException">Value of <paramref name="destinationHost"/> is <see langword="null"/> or empty.</exception>
         /// <exception cref="ArgumentOutOfRangeException">Value of <paramref name="destinationPort"/> less than 1 or greater than 65535.</exception>
         /// <exception cref="ProxyException">Error while working with the proxy.</exception>
-        public async Task<TcpClient> ConnectAsync(string destinationHost, int destinationPort, TimeSpan receiveTimeout, TimeSpan sendTimeout, TimeSpan connectTimeout, TcpClient tcpClient = null, CancellationToken cancellationToken = default)
+        public async Task<TcpClient> ConnectAsync(string destinationHost, int destinationPort, TimeSpan receiveTimeout, TimeSpan sendTimeout, TimeSpan connectTimeout, TcpClient? tcpClient, CancellationToken cancellationToken = default)
         {
             var client = tcpClient ?? new TcpClient()
             {
@@ -53,6 +53,9 @@ namespace MVNet
             }
             else
             {
+                if (Settings == null)
+                    throw new ProxyException("Proxy settings are not configured. Please provide valid proxy settings.");
+
                 host = Settings.Host;
                 port = Settings.Port;
             }
@@ -95,9 +98,11 @@ namespace MVNet
 
         public static ProxyClient Parse(Uri uri, NetworkCredential? credentials = default)
         {
-            ProxySettings settings = new ProxySettings();
-            settings.Host = uri.Host;
-            settings.Port = uri.Port;
+            ProxySettings settings = new ProxySettings
+            {
+                Host = uri.Host,
+                Port = uri.Port
+            };
             if (credentials != null)
                 settings.Credentials = credentials;
 
@@ -117,9 +122,11 @@ namespace MVNet
                         var data = Convert.FromHexString(uri.Host).ToStringArray();
                         if (data.Length == 3)
                         {
-                            settings = new ProxySettings();
-                            settings.Host = data[0];
-                            settings.Port = Convert.ToInt32(data[1]);
+                            settings = new ProxySettings
+                            {
+                                Host = data[0],
+                                Port = Convert.ToInt32(data[1])
+                            };
                             if (credentials != null)
                                 settings.Credentials = credentials;
 
@@ -140,48 +147,25 @@ namespace MVNet
         public static ProxyClient Parse(string uri, NetworkCredential? credentials = default)
         {
             Uri address = new UriBuilder(uri).Uri;
-
-            ProxySettings settings = new ProxySettings();
-            settings.Host = address.Host;
-            settings.Port = address.Port;
-            if (credentials != null)
-                settings.Credentials = credentials;
-
-            switch (address.Scheme)
-            {
-                case "http":
-                    return new HttpProxyClient(settings);
-                case "socks4":
-                    return new Socks4ProxyClient(settings);
-                case "socks4a":
-                    return new Socks4aProxyClient(settings);
-                case "socks5":
-                    return new Socks5ProxyClient(settings);
-                case "ap":
-                    try
-                    {
-                        var data = Convert.FromHexString(address.Host).ToStringArray();
-                        if (data.Length == 3)
-                        {
-                            settings = new ProxySettings();
-                            settings.Host = data[0];
-                            settings.Port = Convert.ToInt32(data[1]);
-                            if (credentials != null)
-                                settings.Credentials = credentials;
-
-                            return new AzadiProxyClient(data[2], settings);
-                        }
-                        else
-                            throw new ProxyException("Azadi proxy parsing error");
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new ProxyException("Azadi proxy parsing error", ex);
-                    }
-                default:
-                    return new NoProxyClient();
-
-            }
+            return Parse(address, credentials);
         }
+
+        public static ProxyClient UseHappHttp(int port = 10808) =>
+            Parse($"http://127.0.0.1:{port}");
+
+        public static ProxyClient UseHappSocks(int port = 10808) =>
+            Parse($"socks5://127.0.0.1:{port}");
+
+        public static ProxyClient UseCharlesHttp(int port = 8888) =>
+            Parse($"http://127.0.0.1:{port}");
+
+        public static ProxyClient UseCharlesSocks(int port = 8889) =>
+            Parse($"socks5://127.0.0.1:{port}");
+
+        public static ProxyClient UseReqableHttp(int port = 9000) =>
+            Parse($"http://127.0.0.1:{port}");
+
+        public static ProxyClient UseReqableSocks(int port = 9000) =>
+            Parse($"socks5://127.0.0.1:{port}");
     }
 }

@@ -1,10 +1,6 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Net;
-using System.Runtime.Serialization.Formatters.Binary;
 using System.Text;
-using System.Threading.Tasks;
+using System.Text.Json;
 
 namespace MVNet
 {
@@ -75,11 +71,13 @@ namespace MVNet
 
         private static readonly char[] ReservedChars = { ' ', '\t', '\r', '\n', '=', ';', ',' };
 
-        private static BinaryFormatter Bf => _binaryFormatter ?? (_binaryFormatter = new BinaryFormatter());
-        private static BinaryFormatter _binaryFormatter;
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
 
 
-        public CookieStorage(bool isLocked = false, CookieContainer container = null, bool ignoreInvalidCookie = false)
+        public CookieStorage(bool isLocked = false, CookieContainer? container = null, bool ignoreInvalidCookie = false)
         {
             IsLocked = isLocked;
             Container = container ?? new CookieContainer();
@@ -152,12 +150,12 @@ namespace MVNet
         {
             // Separate the Cross-domain cookie - if not, there will be an exception.
             // Separate all key=value
-            var arguments = rawCookie.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            var arguments = rawCookie.Split([';'], StringSplitOptions.RemoveEmptyEntries);
             if (arguments.Length == 0)
                 return;
 
             // Get the key and value of the Cookie itself
-            var keyValue = arguments[0].Split(new[] { '=' }, 2);
+            var keyValue = arguments[0].Split(['='], 2);
             if (keyValue.Length <= 1)
                 return;
 
@@ -402,25 +400,32 @@ namespace MVNet
         /// <param name="overwrite">Overwrite file if it already exists</param>
         public void SaveToFile(string filePath, bool overwrite = true)
         {
-            if (!overwrite && File.Exists(filePath))
-                throw new ArgumentException(string.Format("Cookies file '${0}' already exists.", filePath), nameof(filePath));
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("File path cannot be null or empty.", nameof(filePath));
 
-            using (var fs = new FileStream(filePath, FileMode.OpenOrCreate))
-                Bf.Serialize(fs, this);
+            byte[] data = ToBytes();
+            using var fs = new FileStream(
+                filePath,
+                overwrite ? FileMode.Create : FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None);
+
+            fs.Write(data, 0, data.Length);
         }
 
         /// <summary>
-        /// Loading <see cref="CookieStorage"/> from file.
+        /// Loads <see cref="CookieStorage"/> from a file.
         /// </summary>
-        /// <param name="filePath">Path to the cookie file</param>
-        /// <returns>Return <see cref="CookieStorage"/>, which is set in the property <see cref="HttpRequest"/> Cookies.</returns>
+        /// <param name="filePath">Path to the cookie file.</param>
         public static CookieStorage LoadFromFile(string filePath)
         {
-            if (!File.Exists(filePath))
-                throw new FileNotFoundException($"Файл с куками '${filePath}' не найден", nameof(filePath));
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("File path cannot be null or empty.", nameof(filePath));
 
-            using (var fs = new FileStream(filePath, FileMode.Open))
-                return (CookieStorage)Bf.Deserialize(fs);
+            if (!File.Exists(filePath))
+                throw new FileNotFoundException("Cookie file was not found.", filePath);
+
+            return FromBytes(File.ReadAllBytes(filePath));
         }
 
         #endregion
@@ -428,30 +433,124 @@ namespace MVNet
         #region Save / Load: Bytes
 
         /// <summary>
-        /// Stores the cookie in an array of bytes.
+        /// Stores the cookies in a JSON-encoded byte array.
         /// </summary>
         public byte[] ToBytes()
         {
-            byte[] r;
-
-            using (var ms = new MemoryStream())
+            var snapshot = new CookieStorageSnapshot
             {
-                Bf.Serialize(ms, this);
-                r = ms.ToArray();
+                IsLocked = IsLocked,
+                ExpireBeforeSet = ExpireBeforeSet,
+                EscapeValuesOnReceive = EscapeValuesOnReceive,
+                IgnoreInvalidCookie = IgnoreInvalidCookie,
+                IgnoreSetForExpiredCookies = IgnoreSetForExpiredCookies,
+                UnescapeValuesOnSendCustomized = _unescapeValuesOnSendCustomized,
+                UnescapeValuesOnSend = _unescapeValuesOnSend,
+                Cookies = new List<CookieSnapshot>()
+            };
+
+            foreach (Cookie cookie in Container.GetAllCookies())
+            {
+                snapshot.Cookies.Add(new CookieSnapshot
+                {
+                    Comment = cookie.Comment,
+                    CommentUri = cookie.CommentUri,
+                    Discard = cookie.Discard,
+                    Domain = cookie.Domain,
+                    Expired = cookie.Expired,
+                    Expires = cookie.Expires,
+                    HttpOnly = cookie.HttpOnly,
+                    Name = cookie.Name,
+                    Path = cookie.Path,
+                    Port = cookie.Port,
+                    Secure = cookie.Secure,
+                    Value = cookie.Value,
+                    Version = cookie.Version
+                });
             }
 
-            return r;
+            return JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonOptions);
         }
 
         /// <summary>
-        /// Loading <see cref="CookieStorage"/> from an array of bytes.
+        /// Loads <see cref="CookieStorage"/> from a JSON-encoded byte array.
         /// </summary>
-        /// <param name="bytes">Массив байт</param>
-        /// <returns>Return <see cref="CookieStorage"/>, which is set in the property <see cref="HttpRequest"/> Cookies.</returns>
+        /// <param name="bytes">Serialized cookie data.</param>
         public static CookieStorage FromBytes(byte[] bytes)
         {
-            using (var ms = new MemoryStream(bytes))
-                return (CookieStorage)Bf.Deserialize(ms);
+            if (bytes == null)
+                throw new ArgumentNullException(nameof(bytes));
+
+            var snapshot = JsonSerializer.Deserialize<CookieStorageSnapshot>(bytes, JsonOptions)
+                ?? throw new InvalidDataException("Cookie data is empty or invalid.");
+
+            var storage = new CookieStorage(
+                snapshot.IsLocked,
+                new CookieContainer(),
+                snapshot.IgnoreInvalidCookie)
+            {
+                ExpireBeforeSet = snapshot.ExpireBeforeSet,
+                EscapeValuesOnReceive = snapshot.EscapeValuesOnReceive,
+                IgnoreSetForExpiredCookies = snapshot.IgnoreSetForExpiredCookies
+            };
+
+            storage._unescapeValuesOnSendCustomized = snapshot.UnescapeValuesOnSendCustomized;
+            storage._unescapeValuesOnSend = snapshot.UnescapeValuesOnSend;
+
+            if (snapshot.Cookies != null)
+            {
+                foreach (CookieSnapshot item in snapshot.Cookies)
+                {
+                    if (string.IsNullOrEmpty(item.Name) || string.IsNullOrEmpty(item.Domain))
+                        continue;
+
+                    var cookie = new Cookie(item.Name, item.Value ?? string.Empty, item.Path ?? "/", item.Domain)
+                    {
+                        Comment = item.Comment,
+                        CommentUri = item.CommentUri,
+                        Discard = item.Discard,
+                        Expired = item.Expired,
+                        Expires = item.Expires,
+                        HttpOnly = item.HttpOnly,
+                        Port = item.Port,
+                        Secure = item.Secure,
+                        Version = item.Version
+                    };
+
+                    storage.Container.Add(cookie);
+                }
+            }
+
+            return storage;
+        }
+
+        private sealed class CookieStorageSnapshot
+        {
+            public bool IsLocked { get; set; }
+            public bool ExpireBeforeSet { get; set; }
+            public bool EscapeValuesOnReceive { get; set; }
+            public bool IgnoreInvalidCookie { get; set; }
+            public bool IgnoreSetForExpiredCookies { get; set; }
+            public bool UnescapeValuesOnSendCustomized { get; set; }
+            public bool UnescapeValuesOnSend { get; set; }
+            public List<CookieSnapshot> Cookies { get; set; }
+        }
+
+        private sealed class CookieSnapshot
+        {
+            public string Comment { get; set; }
+            public Uri CommentUri { get; set; }
+            public bool Discard { get; set; }
+            public string Domain { get; set; }
+            public bool Expired { get; set; }
+            public DateTime Expires { get; set; }
+            public bool HttpOnly { get; set; }
+            public string Name { get; set; }
+            public string Path { get; set; }
+            public string Port { get; set; }
+            public bool Secure { get; set; }
+            public string Value { get; set; }
+            public int Version { get; set; }
         }
 
         #endregion

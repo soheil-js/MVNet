@@ -1,5 +1,7 @@
-﻿using System.Net;
-using System.Net.Sockets;
+﻿using MVNet.Protocols;
+using MVNet.Protocols.Http1;
+using MVNet.Protocols.Http2;
+using System.Net;
 using System.Net.Security;
 using System.Security.Authentication;
 
@@ -10,9 +12,7 @@ namespace MVNet
     /// </summary>
     public class HttpClient : IDisposable
     {
-        private TcpClient? tcpClient;
-        private Stream? connectionCommonStream;
-        private NetworkStream? connectionNetworkStream;
+        private HttpConnection? connection;
 
         #region Properties
 
@@ -22,7 +22,35 @@ namespace MVNet
         public ProxyClient Proxy { get; set; }
 
         /// <summary>
+        /// The protocol versions this client can speak (HTTP/1.1 and HTTP/2 by default).
+        /// Register an <see cref="IHttpProtocolHandler"/> here to add support for another version.
+        /// </summary>
+        public HttpProtocolRegistry Protocols { get; }
+
+        /// <summary>
+        /// How <see cref="HttpRequest.Version"/> is interpreted. The default is
+        /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>: the client uses the requested version
+        /// if the server supports it and otherwise falls back to a lower one.
+        /// <para>
+        /// A request with the default version (1.1) always uses HTTP/1.1. Set <see cref="HttpRequest.Version"/>
+        /// to <see cref="HttpVersion.Version20"/> to use HTTP/2 when the server supports it (over TLS, the
+        /// protocol is negotiated with ALPN; without TLS, HTTP/2 is used with prior knowledge).
+        /// </para>
+        /// <para>
+        /// Note: if <see cref="UseCustomCipherSuites"/> is enabled, HTTP/2 requires cipher suites that are
+        /// allowed by RFC 9113 appendix A, otherwise servers refuse the connection.
+        /// </para>
+        /// </summary>
+        public HttpVersionPolicy VersionPolicy { get; set; } = HttpVersionPolicy.RequestVersionOrLower;
+
+        /// <summary>
+        /// The settings of the HTTP/2 implementation.
+        /// </summary>
+        public Http2Options Http2Options { get; } = new();
+
+        /// <summary>
         /// Gets the raw bytes of all the requests that were sent.
+        /// For HTTP/2 these are the binary frames that were written (connection preface, settings, headers, data).
         /// </summary>
         public List<byte[]> RawRequests { get; } = new();
 
@@ -106,6 +134,11 @@ namespace MVNet
         public HttpClient(ProxyClient? proxyClient = default)
         {
             Proxy = proxyClient ?? new NoProxyClient();
+
+            Protocols = new HttpProtocolRegistry();
+            Protocols.Register(new Http1ProtocolHandler());
+            Protocols.Register(new Http2ProtocolHandler(Http2Options));
+
             if(ServerCertificateCustomValidationCallback == null)
                 ServerCertificateCustomValidationCallback = (sender, certification, chain, sslPolicyErrors) => { return true; };
         }
@@ -131,10 +164,16 @@ namespace MVNet
                 throw new ArgumentNullException(nameof(request));
             }
 
-            await CreateConnection(request, cancellationToken).ConfigureAwait(false);
-            await SendDataAsync(request, cancellationToken).ConfigureAwait(false);
+            var handler = await CreateConnection(request, cancellationToken).ConfigureAwait(false);
 
-            var response = await ReceiveDataAsync(request, cancellationToken).ConfigureAwait(false);
+            var sendOptions = new HttpSendOptions
+            {
+                ReadResponseContent = ReadResponseContent,
+                ReadWriteTimeout = ReadWriteTimeOut,
+                RawRequests = RawRequests
+            };
+
+            var response = await handler.SendAsync(request, connection!, sendOptions, cancellationToken).ConfigureAwait(false);
 
             try
             {
@@ -192,73 +231,87 @@ namespace MVNet
             return response;
         }
 
-        private async Task SendDataAsync(HttpRequest request, CancellationToken cancellationToken = default)
-        {
-            var buffer = await request.GetBytesAsync(cancellationToken);
-            await connectionCommonStream!.WriteAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
-
-            RawRequests.Add(buffer);
-        }
-
-        private Task<HttpResponse> ReceiveDataAsync(HttpRequest request,
-            CancellationToken cancellationToken) =>
-            new HttpResponseBuilder().GetResponseAsync(request, connectionCommonStream!, ReadResponseContent, cancellationToken);
-
-        private async Task CreateConnection(HttpRequest request, CancellationToken cancellationToken)
+        /// <summary>
+        /// Opens the connection for <paramref name="request"/> and returns the protocol handler that has to be used on it.
+        /// </summary>
+        private async Task<IHttpProtocolHandler> CreateConnection(HttpRequest request, CancellationToken cancellationToken)
         {
             // Dispose of any previous connection (if we're coming from a redirect)
-            tcpClient?.Close();
-            connectionCommonStream?.Dispose();
-            connectionNetworkStream?.Dispose();
+            connection?.Dispose();
+            connection = null;
+
+            // The protocols that are allowed for this request
+            var candidates = Protocols.GetCandidates(request.Version, VersionPolicy);
 
             // Get the stream from the proxies TcpClient
             var uri = request.Uri;
-            tcpClient = await Proxy.ConnectAsync(uri.Host, uri.Port, ReadWriteTimeOut, ReadWriteTimeOut, ConnectTimeout, null, cancellationToken);
-            connectionNetworkStream = tcpClient.GetStream();
+            var tcpClient = await Proxy.ConnectAsync(uri.Host, uri.Port, ReadWriteTimeOut, ReadWriteTimeOut, ConnectTimeout, null, cancellationToken);
+            var networkStream = tcpClient.GetStream();
+
+            Stream stream = networkStream;
+            bool isTls = uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase);
+            SslApplicationProtocol negotiatedProtocol = default;
 
             // If https, set up a TLS stream
-            if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+            if (isTls)
             {
                 try
                 {
-                    var sslStream = new SslStream(connectionNetworkStream, false, ServerCertificateCustomValidationCallback);
+                    var sslStream = new SslStream(networkStream, false, ServerCertificateCustomValidationCallback);
 
                     var sslOptions = new SslClientAuthenticationOptions
                     {
                         TargetHost = uri.Host,
-                        EnabledSslProtocols = SslProtocols
+                        EnabledSslProtocols = SslProtocols,
+                        ApplicationProtocols = Protocols.GetAlpnProtocols(candidates)
                     };
 
-                    if (UseCustomCipherSuites)
+                    if (UseCustomCipherSuites && !OperatingSystem.IsWindows())
                     {
                         sslOptions.CipherSuitesPolicy = new CipherSuitesPolicy(AllowedCipherSuites);
                     }
 
-                    connectionCommonStream = sslStream;
+                    stream = sslStream;
                     await sslStream.AuthenticateAsClientAsync(sslOptions, cancellationToken);
+                    negotiatedProtocol = sslStream.NegotiatedApplicationProtocol;
                 }
                 catch (Exception ex)
                 {
                     if (ex is IOException || ex is AuthenticationException)
                     {
-                        throw new ProxyException("Failed SSL connect");
+                        tcpClient.Close();
+                        stream.Dispose();
+                        networkStream.Dispose();
+                        throw new ProxyException("Failed SSL connect", ex);
                     }
 
+                    tcpClient.Close();
+                    stream.Dispose();
+                    networkStream.Dispose();
                     throw;
                 }
             }
-            else
+
+            connection = new HttpConnection(uri, tcpClient, networkStream, stream, isTls, negotiatedProtocol);
+
+            try
             {
-                connectionCommonStream = connectionNetworkStream;
+                // What the server agreed to (ALPN) decides which protocol runs on this connection
+                return Protocols.Select(candidates, request.Version, isTls, negotiatedProtocol);
+            }
+            catch
+            {
+                connection.Dispose();
+                connection = null;
+                throw;
             }
         }
 
         /// <inheritdoc/>
         public void Dispose()
         {
-            tcpClient?.Dispose();
-            connectionCommonStream?.Dispose();
-            connectionNetworkStream?.Dispose();
+            connection?.Dispose();
+            connection = null;
         }
     }
 }

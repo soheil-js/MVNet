@@ -17,9 +17,9 @@ try
             req.AddHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36");
 
             using HttpResponse res = await client.SendAsync(req);
-            var cookies = res.GetCookies();
+            var content = await res.Content.ReadAsStringAsync();
 
-            Console.WriteLine($"Request #{i}: HTTP/{res.Version} - StatusCode: {(int)res.StatusCode} - Cookies: {cookies.Count}");
+            Console.WriteLine($"Request #{i}: HTTP/{res.Version} - StatusCode: {(int)res.StatusCode} - Content: {content.Length}");
         }
         catch (Exception ex)
         {

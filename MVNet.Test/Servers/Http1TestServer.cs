@@ -1,13 +1,20 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace MVNet.Test
 {
     /// <summary>
-    /// A minimal HTTP/1.1 server used by the concurrency tests. It records how many exchanges are in flight at
-    /// the same time, which is how the tests prove that concurrent requests really run in parallel on separate
+    /// A minimal HTTP/1.1 server used by the tests. It records how many exchanges are in flight at the same time,
+    /// which is how the concurrency tests prove that concurrent requests really run in parallel on separate
     /// connections instead of being serialized.
+    /// <para>
+    /// Every fault knob below is opt-in and defaults to the behaviour the concurrency tests rely on: one write per
+    /// response, no TLS, a well formed <c>Content-Length</c> response.
+    /// </para>
     /// </summary>
     internal sealed class Http1TestServer : IAsyncDisposable
     {
@@ -30,7 +37,7 @@ namespace MVNet.Test
 
         public int Port { get; }
 
-        public string Url(string path) => $"http://127.0.0.1:{Port}{path}";
+        public string Url(string path) => $"{Scheme}://127.0.0.1:{Port}{path}";
 
         public int AcceptedConnections => Volatile.Read(ref acceptedConnections);
 
@@ -43,6 +50,48 @@ namespace MVNet.Test
         public int BodySize { get; set; } = 5;
 
         public bool KeepAlive { get; set; } = true;
+
+        /// <summary>
+        /// When set, every accepted connection is wrapped in TLS with this certificate, and <see cref="Url"/>
+        /// returns an <c>https</c> address.
+        /// </summary>
+        public X509Certificate2? Certificate { get; set; }
+
+        /// <summary>
+        /// The ALPN protocols advertised by the TLS server. Null means "do not advertise any".
+        /// </summary>
+        public List<SslApplicationProtocol>? TlsApplicationProtocols { get; set; }
+
+        public string Scheme => Certificate is null ? "http" : "https";
+
+        /// <summary>
+        /// When set, this text is written verbatim instead of the default response. It allows malformed status
+        /// lines, informational responses, 204/304 responses, chunked bodies with trailers and anything else that
+        /// the fixed response cannot express.
+        /// </summary>
+        public string? ForcedRawResponse { get; set; }
+
+        /// <summary>
+        /// Reads the request and then never answers, keeping the connection open. Models a server that accepts a
+        /// request and stalls before sending a single byte of the response.
+        /// </summary>
+        public bool StallBeforeResponse { get; set; }
+
+        /// <summary>
+        /// Writes only the first N bytes of the response and then stalls forever. Models a response that is cut
+        /// off in the middle of the status line, of the headers or of the body.
+        /// </summary>
+        public int? StallAfterResponseBytes { get; set; }
+
+        /// <summary>
+        /// When greater than zero, responses are written in pieces of this many bytes with a flush in between.
+        /// </summary>
+        public int WriteChunkSize { get; set; }
+
+        /// <summary>
+        /// The delay between the pieces written when <see cref="WriteChunkSize"/> is set.
+        /// </summary>
+        public TimeSpan WriteChunkDelay { get; set; }
 
         /// <summary>
         /// Makes the next accepted connection fail immediately (used to test connection failures).
@@ -90,7 +139,7 @@ namespace MVNet.Test
                         return;
                     }
 
-                    var stream = client.GetStream();
+                    var stream = await UpgradeAsync(client.GetStream(), cancellationToken).ConfigureAwait(false);
                     var reader = new RequestReader(stream);
 
                     while (!cancellationToken.IsCancellationRequested)
@@ -202,19 +251,13 @@ namespace MVNet.Test
                                 await Task.Delay(delay, cancellationToken);
                             }
 
-                            var body = new byte[size];
-                            Array.Fill(body, (byte)'x');
-
-                            var head = Encoding.ASCII.GetBytes(
-                                $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {size}\r\nConnection: {(close ? "close" : "keep-alive")}\r\n\r\n");
-
-                            await stream.WriteAsync(head, cancellationToken);
-                            if (size > 0)
+                            if (StallBeforeResponse)
                             {
-                                await stream.WriteAsync(body, cancellationToken);
+                                await StreamHelpers.StallAsync(cancellationToken);
+                                return;
                             }
 
-                            await stream.FlushAsync(cancellationToken);
+                            await WriteResponseAsync(stream, BuildResponse(size, close), cancellationToken);
                             Interlocked.Increment(ref completedRequests);
                         }
                         finally
@@ -230,10 +273,68 @@ namespace MVNet.Test
                 }
             }
             catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException
-                or ObjectDisposedException)
+                or ObjectDisposedException or AuthenticationException)
             {
-                // The client went away (cancellation, connection reset, ...): nothing to do for a test server.
+                // The client went away (cancellation, connection reset, a rejected certificate, ...):
+                // nothing to do for a test server.
             }
+        }
+
+        private async Task<Stream> UpgradeAsync(NetworkStream networkStream, CancellationToken cancellationToken)
+        {
+            if (Certificate is null)
+            {
+                return networkStream;
+            }
+
+            var ssl = new SslStream(networkStream, leaveInnerStreamOpen: false);
+
+            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = Certificate,
+                ApplicationProtocols = TlsApplicationProtocols
+            }, cancellationToken).ConfigureAwait(false);
+
+            return ssl;
+        }
+
+        private byte[] BuildResponse(int size, bool close)
+        {
+            if (ForcedRawResponse != null)
+            {
+                return Encoding.ASCII.GetBytes(ForcedRawResponse);
+            }
+
+            var body = new byte[size];
+            Array.Fill(body, (byte)'x');
+
+            var head = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {size}\r\nConnection: {(close ? "close" : "keep-alive")}\r\n\r\n");
+
+            var response = new byte[head.Length + body.Length];
+            head.CopyTo(response, 0);
+            body.CopyTo(response, head.Length);
+
+            return response;
+        }
+
+        private async Task WriteResponseAsync(Stream stream, byte[] payload, CancellationToken cancellationToken)
+        {
+            int stallAfter = StallAfterResponseBytes ?? int.MaxValue;
+
+            if (stallAfter >= payload.Length)
+            {
+                await stream.WriteSplitAsync(payload, WriteChunkSize, WriteChunkDelay, cancellationToken);
+                return;
+            }
+
+            if (stallAfter > 0)
+            {
+                await stream.WriteSplitAsync(payload.AsMemory(0, stallAfter), WriteChunkSize, WriteChunkDelay,
+                    cancellationToken);
+            }
+
+            await StreamHelpers.StallAsync(cancellationToken);
         }
 
         private void UpdateMaxConcurrent()

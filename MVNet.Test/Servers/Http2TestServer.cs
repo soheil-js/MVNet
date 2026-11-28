@@ -1,14 +1,42 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace MVNet.Test
 {
     /// <summary>
-    /// A minimal HTTP/2 (h2c, prior knowledge) server used by the tests. It answers every HEADERS frame with a
-    /// response on the same stream and records how many streams were being served at the same time, which proves
-    /// that the client actually multiplexes.
+    /// The faults that <see cref="Http2TestServer"/> can inject on the first HEADERS frame it receives.
+    /// Each one produces a frame the client must reject as a connection error, except
+    /// <see cref="UnknownFrameType"/>, which RFC 9113 requires clients to ignore.
+    /// </summary>
+    public enum Http2ServerFault
+    {
+        None,
+
+        /// <summary>A DATA frame on a stream that never received its response headers.</summary>
+        DataBeforeHeaders,
+
+        /// <summary>A CONTINUATION frame without a preceding HEADERS frame.</summary>
+        ContinuationWithoutHeaders,
+
+        /// <summary>A PING frame whose payload is not 8 bytes long.</summary>
+        PingWithBadLength,
+
+        /// <summary>A frame larger than the SETTINGS_MAX_FRAME_SIZE advertised by the client.</summary>
+        OversizedDataFrame,
+
+        /// <summary>An unknown frame type, which the client has to ignore.</summary>
+        UnknownFrameType
+    }
+
+    /// <summary>
+    /// A minimal HTTP/2 (h2c prior knowledge, or h2 over TLS when <see cref="Certificate"/> is set) server used by the
+    /// tests. It answers every HEADERS frame with a response on the same stream and records how many streams were
+    /// being served at the same time, which proves that the client actually multiplexes.
     /// </summary>
     internal sealed class Http2TestServer : IAsyncDisposable
     {
@@ -22,6 +50,8 @@ namespace MVNet.Test
         private int maxConcurrentStreams;
         private int completedRequests;
         private int failNextConnection;
+        private int resetNextStream;
+        private int fault;
 
         public Http2TestServer()
         {
@@ -33,7 +63,7 @@ namespace MVNet.Test
 
         public int Port { get; }
 
-        public string Url(string path) => $"http://127.0.0.1:{Port}{path}";
+        public string Url(string path) => $"{Scheme}://127.0.0.1:{Port}{path}";
 
         public int AcceptedConnections => Volatile.Read(ref acceptedConnections);
 
@@ -44,6 +74,72 @@ namespace MVNet.Test
         public TimeSpan Delay { get; set; }
 
         public int BodySize { get; set; } = 5;
+
+        /// <summary>
+        /// When set, every accepted connection is wrapped in TLS with this certificate and HTTP/2 is negotiated
+        /// through ALPN, which is how the protocol is used in the real world.
+        /// </summary>
+        public X509Certificate2? Certificate { get; set; }
+
+        /// <summary>
+        /// The ALPN protocol advertised by the TLS server. HTTP/2 servers must only advertise "h2".
+        /// </summary>
+        public string AlpnProtocol { get; set; } = "h2";
+
+        public string Scheme => Certificate is null ? "http" : "https";
+
+        /// <summary>
+        /// After this many responses have been written on a connection, the server sends GOAWAY and then stops
+        /// answering new streams but keeps the connection open. This is the "graceful shutdown while requests are
+        /// active" pattern used by every large HTTP/2 frontend.
+        /// </summary>
+        public int? GoAwayAfterResponses { get; set; }
+
+        /// <summary>
+        /// The last stream id reported in the GOAWAY frame. Streams with a higher id are failed by the client.
+        /// </summary>
+        public int GoAwayLastStreamId { get; set; }
+
+        /// <summary>
+        /// The error code of the GOAWAY frame. Zero is NO_ERROR.
+        /// </summary>
+        public uint GoAwayErrorCode { get; set; }
+
+        /// <summary>
+        /// Resets the payload of the next RST_STREAM. Defaults to CANCEL (8).
+        /// </summary>
+        public uint ResetStreamErrorCode { get; set; } = 8;
+
+        /// <summary>
+        /// Makes the next stream fail with RST_STREAM instead of receiving a response (one shot).
+        /// </summary>
+        public bool ResetNextStream
+        {
+            set
+            {
+                if (value)
+                {
+                    Interlocked.Exchange(ref resetNextStream, 1);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Injects the given fault on the next HEADERS frame (one shot per process: it is consumed by the first
+        /// connection that uses it).
+        /// </summary>
+        public Http2ServerFault Fault
+        {
+            get => (Http2ServerFault)Volatile.Read(ref fault);
+            set => Interlocked.Exchange(ref fault, (int)value);
+        }
+
+        /// <summary>
+        /// When greater than zero, every frame is written in pieces of this many bytes with a flush in between.
+        /// </summary>
+        public int WriteChunkSize { get; set; }
+
+        public TimeSpan WriteChunkDelay { get; set; }
 
         /// <summary>
         /// When false the server never widens the send window of the client, so a request body is stuck after the
@@ -66,6 +162,10 @@ namespace MVNet.Test
         }
 
         internal bool ConsumeFailNextConnection() => Interlocked.Exchange(ref failNextConnection, 0) != 0;
+
+        internal bool ConsumeResetStream() => Interlocked.Exchange(ref resetNextStream, 0) != 0;
+
+        internal Http2ServerFault ConsumeFault() => (Http2ServerFault)Interlocked.Exchange(ref fault, 0);
 
         internal void OnStreamStarted()
         {
@@ -119,14 +219,33 @@ namespace MVNet.Test
             {
                 using (client)
                 {
-                    var connection = new Connection(client.GetStream(), this, cancellationToken);
+                    var stream = await UpgradeAsync(client.GetStream(), cancellationToken).ConfigureAwait(false);
+                    var connection = new Connection(stream, this, cancellationToken);
                     await connection.RunAsync();
                 }
             }
             catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException
-                or ObjectDisposedException)
+                or ObjectDisposedException or AuthenticationException)
             {
             }
+        }
+
+        private async Task<Stream> UpgradeAsync(NetworkStream networkStream, CancellationToken cancellationToken)
+        {
+            if (Certificate is null)
+            {
+                return networkStream;
+            }
+
+            var ssl = new SslStream(networkStream, leaveInnerStreamOpen: false);
+
+            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = Certificate,
+                ApplicationProtocols = [new SslApplicationProtocol(AlpnProtocol)]
+            }, cancellationToken).ConfigureAwait(false);
+
+            return ssl;
         }
 
         public async ValueTask DisposeAsync()
@@ -174,6 +293,9 @@ namespace MVNet.Test
             private readonly Http2TestServer server;
             private readonly CancellationToken cancellationToken;
             private readonly SemaphoreSlim sendLock = new(1, 1);
+            private int responsesSent;
+            private bool goAwaySent;
+            private bool goAwayPending;
 
             public Connection(Stream stream, Http2TestServer server, CancellationToken cancellationToken)
             {
@@ -261,6 +383,21 @@ namespace MVNet.Test
                                 endHeaders = (flags & 0x4) != 0;
                             }
 
+                            var fault = server.ConsumeFault();
+
+                            if (fault != Http2ServerFault.None)
+                            {
+                                await ApplyFaultAsync(fault, streamId);
+
+                                if (fault == Http2ServerFault.UnknownFrameType)
+                                {
+                                    // The client has to ignore it, so the stream still gets its response.
+                                    _ = RespondAsync(streamId);
+                                }
+
+                                break;
+                            }
+
                             _ = RespondAsync(streamId);
                             break;
                         }
@@ -284,6 +421,34 @@ namespace MVNet.Test
                 }
             }
 
+            private async Task ApplyFaultAsync(Http2ServerFault fault, int streamId)
+            {
+                switch (fault)
+                {
+                    case Http2ServerFault.DataBeforeHeaders:
+                        // DATA on a stream that never received response headers is a connection error.
+                        await SendFrameAsync(0, 0, streamId, new byte[4]);
+                        break;
+
+                    case Http2ServerFault.ContinuationWithoutHeaders:
+                        await SendFrameAsync(9, 0x4, streamId, Array.Empty<byte>());
+                        break;
+
+                    case Http2ServerFault.PingWithBadLength:
+                        await SendFrameAsync(6, 0, 0, new byte[4]);
+                        break;
+
+                    case Http2ServerFault.OversizedDataFrame:
+                        // Larger than the 16384 byte SETTINGS_MAX_FRAME_SIZE advertised by the client.
+                        await SendFrameAsync(0, 0, streamId, new byte[20000]);
+                        break;
+
+                    case Http2ServerFault.UnknownFrameType:
+                        await SendFrameAsync(0xEE, 0, 0, new byte[3]);
+                        break;
+                }
+            }
+
             private async Task RespondAsync(int streamId)
             {
                 server.OnStreamStarted();
@@ -293,6 +458,18 @@ namespace MVNet.Test
                     if (server.Delay > TimeSpan.Zero)
                     {
                         await Task.Delay(server.Delay, cancellationToken);
+                    }
+
+                    // After GOAWAY the connection is draining: already opened streams get nothing more.
+                    if (goAwaySent)
+                    {
+                        return;
+                    }
+
+                    if (server.ConsumeResetStream())
+                    {
+                        await SendFrameAsync(3, 0, streamId, UInt32(server.ResetStreamErrorCode));
+                        return;
                     }
 
                     int size = server.BodySize;
@@ -319,6 +496,12 @@ namespace MVNet.Test
                         offset += length;
                     }
                     while (offset < body.Length);
+
+                    if (!goAwaySent && server.GoAwayAfterResponses is int limit &&
+                        Interlocked.Increment(ref responsesSent) >= limit)
+                    {
+                        goAwayPending = true;
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException
                     or ObjectDisposedException)
@@ -327,7 +510,32 @@ namespace MVNet.Test
                 finally
                 {
                     server.OnStreamFinished();
+
+                    if (goAwayPending && !goAwaySent)
+                    {
+                        goAwaySent = true;
+
+                        try
+                        {
+                            await SendGoAwayAsync();
+                        }
+                        catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException
+                            or ObjectDisposedException)
+                        {
+                        }
+                    }
                 }
+            }
+
+            private Task SendGoAwayAsync()
+            {
+                int lastStreamId = server.GoAwayLastStreamId;
+                var payload = new byte[8];
+
+                BinaryPrimitives.WriteUInt32BigEndian(payload, (uint)lastStreamId & 0x7FFFFFFF);
+                BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(4), server.GoAwayErrorCode);
+
+                return SendFrameAsync(7, 0, 0, payload);
             }
 
             private static byte[] Increment(int value)
@@ -337,27 +545,31 @@ namespace MVNet.Test
                 return payload;
             }
 
+            private static byte[] UInt32(uint value)
+            {
+                var payload = new byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(payload, value);
+                return payload;
+            }
+
             private async Task SendFrameAsync(byte type, byte flags, int streamId, byte[] payload)
             {
-                var header = new byte[9];
-                header[0] = (byte)(payload.Length >> 16);
-                header[1] = (byte)(payload.Length >> 8);
-                header[2] = (byte)payload.Length;
-                header[3] = type;
-                header[4] = flags;
-                BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(5), (uint)streamId & 0x7FFFFFFF);
+                var frame = new byte[9 + payload.Length];
+
+                frame[0] = (byte)(payload.Length >> 16);
+                frame[1] = (byte)(payload.Length >> 8);
+                frame[2] = (byte)payload.Length;
+                frame[3] = type;
+                frame[4] = flags;
+                BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(5), (uint)streamId & 0x7FFFFFFF);
+                payload.CopyTo(frame, 9);
 
                 await sendLock.WaitAsync(cancellationToken);
 
                 try
                 {
-                    await stream.WriteAsync(header, cancellationToken);
-                    if (payload.Length > 0)
-                    {
-                        await stream.WriteAsync(payload, cancellationToken);
-                    }
-
-                    await stream.FlushAsync(cancellationToken);
+                    await stream.WriteSplitAsync(frame, server.WriteChunkSize, server.WriteChunkDelay,
+                        cancellationToken);
                 }
                 finally
                 {

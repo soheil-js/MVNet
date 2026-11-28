@@ -53,13 +53,36 @@ namespace MVNet.Protocols.Http2
                 Headers = BuildHeaders(request, body),
                 Body = body,
                 ReadBody = options.ReadResponseContent,
-                RawSink = options.RawRequests == null ? null : options.RawRequests.Add
+                RawSink = options.RawRequests == null ? null : options.RawRequests.Add,
+                ReadTimeout = options.ReadWriteTimeout
             };
 
-            var h2Connection = new Http2Connection(connection.Stream, Options, options.ReadWriteTimeout);
-            var h2Response = await h2Connection.SendAsync(h2Request, cancellationToken).ConfigureAwait(false);
+            var h2Connection = connection.MultiplexedConnection;
+            bool ownsConnection = false;
 
-            return await BuildResponseAsync(request, h2Response, cancellationToken).ConfigureAwait(false);
+            if (h2Connection == null)
+            {
+                // The handler was used directly, without the connection pool: give this connection its own
+                // multiplexed state, which is closed when the request is done.
+                h2Connection = new Http2Connection(connection.Transport, Options);
+                await h2Connection.StartAsync(cancellationToken).ConfigureAwait(false);
+                ownsConnection = true;
+            }
+
+            try
+            {
+                // The stream is independent from the streams of other requests on the same connection.
+                var h2Response = await h2Connection.SendAsync(h2Request, cancellationToken).ConfigureAwait(false);
+
+                return await BuildResponseAsync(request, h2Response, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (ownsConnection)
+                {
+                    h2Connection.Dispose();
+                }
+            }
         }
 
         private List<Http2HeaderField> BuildHeaders(HttpRequest request, byte[]? body)

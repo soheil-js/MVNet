@@ -9,6 +9,38 @@ Lightweight, high-control HTTP/1.1 & HTTP/2 library for .NET
 - **Smart Cookie & Redirect Management:** Automatic handling of 3xx redirects, cookie persistence, filtering, and file/byte serialization.
 - **Low-Level Inspection & Performance:** Built on modern `.NET 10` pipelines with access to raw request bytes and frames.
 
+## Concurrency
+A single `FetchClient` can be shared by any number of concurrent requests. Every request leases its own connection
+from `FetchClient.ConnectionPool` (a connection, or a stream for multiplexed protocols), so no request can dispose,
+replace or read from the connection of another one.
+
+- **HTTP/1.1:** a connection carries one request/response exchange at a time. Concurrent requests use separate
+  connections (up to `ConnectionPool.MaxConnectionsPerOrigin`), and a connection goes back to the pool only when the
+  response was complete, framed exactly and the request did not ask to close it.
+- **HTTP/2:** one connection per origin is shared by all requests. Requests run on independent streams over a
+  single connection: one dedicated frame reader, a coordinated frame writer and independent per-stream flow control.
+
+```csharp
+using FetchClient client = new FetchClient();
+client.ConnectionPool.MaxConnectionsPerOrigin = 32; // HTTP/1.1 only, HTTP/2 connections are shared
+
+var tasks = Enumerable.Range(0, 100).Select(async _ =>
+{
+    using HttpRequest req = new HttpRequest("https://www.example.com/");
+    using HttpResponse res = await client.SendAsync(req);
+    return await res.Content.ReadAsStringAsync();
+});
+
+string[] bodies = await Task.WhenAll(tasks);
+```
+
+### Transport layer (for new protocols)
+`HttpConnection.Transport` is a `TransportConnection`: it owns the stream and hands out `TransportLease` objects
+that serialize the read and the write side. A handler holds a read lease while a logical read operation lasts (a
+frame, a header block, a whole HTTP/1.1 response) and a write lease while it writes, so two operations are never
+pending on the stream at the same time. Custom protocol handlers registered in `FetchClient.Protocols` should perform
+their I/O through it instead of using the raw stream.
+
 ## Example
 ```csharp
 using MVNet;

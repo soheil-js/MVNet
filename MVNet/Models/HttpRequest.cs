@@ -216,6 +216,21 @@ namespace MVNet
         }
 
         /// <summary>
+        /// Whether the serialized request allows the connection to stay open after the exchange.
+        /// Only meaningful for HTTP/1.x: <see cref="CollectHeaders"/> adds <c>Connection: Close</c> when the caller
+        /// did not set a Connection header.
+        /// </summary>
+        internal bool RequestsKeepAlive()
+        {
+            if (HeaderExists("Connection", out var actualName))
+            {
+                return !Headers[actualName!].Contains("close", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Reads the body of this request, or returns null if there is none.
         /// </summary>
         internal async Task<byte[]?> GetBodyBytesAsync(CancellationToken cancellationToken = default)

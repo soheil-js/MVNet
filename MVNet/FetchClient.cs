@@ -1,4 +1,4 @@
-﻿using MVNet.Protocols;
+using MVNet.Protocols;
 using MVNet.Protocols.Http1;
 using MVNet.Protocols.Http2;
 using System.Net;
@@ -9,10 +9,15 @@ namespace MVNet
 {
     /// <summary>
     /// Sends HTTP requests and receives responses.
+    /// <para>
+    /// One instance can be shared by any number of concurrent requests: every request leases its own connection
+    /// (or its own stream, for multiplexed protocols) from <see cref="ConnectionPool"/>, so no request can dispose,
+    /// replace or read from the connection of another one.
+    /// </para>
     /// </summary>
     public class FetchClient : IDisposable
     {
-        private HttpConnection? connection;
+        private readonly SynchronizedCollection<byte[]> rawRequests;
 
         #region Properties
 
@@ -26,6 +31,12 @@ namespace MVNet
         /// Register an <see cref="IHttpProtocolHandler"/> here to add support for another version.
         /// </summary>
         public HttpProtocolRegistry Protocols { get; }
+
+        /// <summary>
+        /// The connections of this client. HTTP/1.1 connections are leased exclusively and reused when healthy,
+        /// HTTP/2 connections are shared by all concurrent requests of an origin.
+        /// </summary>
+        public HttpConnectionPool ConnectionPool { get; }
 
         /// <summary>
         /// How <see cref="HttpRequest.Version"/> is interpreted. The default is
@@ -139,6 +150,9 @@ namespace MVNet
             Protocols.Register(new Http1ProtocolHandler());
             Protocols.Register(new Http2ProtocolHandler(Http2Options));
 
+            rawRequests = new SynchronizedCollection<byte[]>(RawRequests);
+            ConnectionPool = new HttpConnectionPool(Protocols, CreateConnectionAsync);
+
             if(ServerCertificateCustomValidationCallback == null)
                 ServerCertificateCustomValidationCallback = (sender, certification, chain, sslPolicyErrors) => { return true; };
         }
@@ -164,16 +178,25 @@ namespace MVNet
                 throw new ArgumentNullException(nameof(request));
             }
 
-            var handler = await CreateConnection(request, cancellationToken).ConfigureAwait(false);
-
             var sendOptions = new HttpSendOptions
             {
                 ReadResponseContent = ReadResponseContent,
                 ReadWriteTimeout = ReadWriteTimeOut,
-                RawRequests = RawRequests
+                RawRequests = rawRequests
             };
 
-            var response = await handler.SendAsync(request, connection!, sendOptions, cancellationToken).ConfigureAwait(false);
+            HttpResponse response;
+
+            // The lease is the only owner of the connection for the duration of this request. Concurrent requests
+            // lease other connections (HTTP/1.1) or other streams (HTTP/2), so disposing the lease can never
+            // affect them.
+            using (var lease = await ConnectionPool.AcquireAsync(request, VersionPolicy, cancellationToken)
+                       .ConfigureAwait(false))
+            {
+                response = await lease.Handler
+                    .SendAsync(request, lease.Connection, sendOptions, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             try
             {
@@ -232,19 +255,13 @@ namespace MVNet
         }
 
         /// <summary>
-        /// Opens the connection for <paramref name="request"/> and returns the protocol handler that has to be used on it.
+        /// Opens a connection for a request. The pool calls this when it needs a new connection for an origin.
+        /// The returned connection is owned by the pool from that moment on.
         /// </summary>
-        private async Task<IHttpProtocolHandler> CreateConnection(HttpRequest request, CancellationToken cancellationToken)
+        private async Task<HttpConnectionResult> CreateConnectionAsync(Uri uri, Version requestedVersion,
+            IReadOnlyList<IHttpProtocolHandler> candidates, CancellationToken cancellationToken)
         {
-            // Dispose of any previous connection (if we're coming from a redirect)
-            connection?.Dispose();
-            connection = null;
-
-            // The protocols that are allowed for this request
-            var candidates = Protocols.GetCandidates(request.Version, VersionPolicy);
-
             // Get the stream from the proxies TcpClient
-            var uri = request.Uri;
             var tcpClient = await Proxy.ConnectAsync(uri.Host, uri.Port, ReadWriteTimeOut, ReadWriteTimeOut, ConnectTimeout, null, cancellationToken);
             var networkStream = tcpClient.GetStream();
 
@@ -255,10 +272,11 @@ namespace MVNet
             // If https, set up a TLS stream
             if (isTls)
             {
+                var sslStream = new SslStream(networkStream, false, ServerCertificateCustomValidationCallback);
+                stream = sslStream;
+
                 try
                 {
-                    var sslStream = new SslStream(networkStream, false, ServerCertificateCustomValidationCallback);
-
                     var sslOptions = new SslClientAuthenticationOptions
                     {
                         TargetHost = uri.Host,
@@ -271,38 +289,35 @@ namespace MVNet
                         sslOptions.CipherSuitesPolicy = new CipherSuitesPolicy(AllowedCipherSuites);
                     }
 
-                    stream = sslStream;
-                    await sslStream.AuthenticateAsClientAsync(sslOptions, cancellationToken);
+                    await sslStream.AuthenticateAsClientAsync(sslOptions, cancellationToken).ConfigureAwait(false);
                     negotiatedProtocol = sslStream.NegotiatedApplicationProtocol;
                 }
                 catch (Exception ex)
                 {
+                    sslStream.Dispose();
+                    tcpClient.Close();
+                    networkStream.Dispose();
+
                     if (ex is IOException || ex is AuthenticationException)
                     {
-                        tcpClient.Close();
-                        stream.Dispose();
-                        networkStream.Dispose();
                         throw new ProxyException("Failed SSL connect", ex);
                     }
 
-                    tcpClient.Close();
-                    stream.Dispose();
-                    networkStream.Dispose();
                     throw;
                 }
             }
 
-            connection = new HttpConnection(uri, tcpClient, networkStream, stream, isTls, negotiatedProtocol);
+            var connection = new HttpConnection(uri, tcpClient, networkStream, stream, isTls, negotiatedProtocol);
 
             try
             {
                 // What the server agreed to (ALPN) decides which protocol runs on this connection
-                return Protocols.Select(candidates, request.Version, isTls, negotiatedProtocol);
+                var handler = Protocols.Select(candidates, requestedVersion, isTls, negotiatedProtocol);
+                return new HttpConnectionResult(connection, handler);
             }
             catch
             {
                 connection.Dispose();
-                connection = null;
                 throw;
             }
         }
@@ -310,8 +325,8 @@ namespace MVNet
         /// <inheritdoc/>
         public void Dispose()
         {
-            connection?.Dispose();
-            connection = null;
+            ConnectionPool.Dispose();
+            GC.SuppressFinalize(this);
         }
     }
 }

@@ -1,7 +1,16 @@
+using MVNet.Transport;
+
 namespace MVNet.Protocols.Http1
 {
     /// <summary>
-    /// HTTP/1.0 and HTTP/1.1 (text based, one request per connection).
+    /// HTTP/1.0 and HTTP/1.1 (text based, one request at a time per connection).
+    /// <para>
+    /// HTTP/1.1 has no multiplexing, so a connection carries exactly one request/response exchange at a time.
+    /// The handler takes the exclusive lease of the transport for the whole exchange: the request is written, the
+    /// response is read, and only then is the connection released. Exclusive ownership between requests is
+    /// guaranteed by <see cref="HttpConnectionPool"/>, which hands a connection to one request at a time and uses
+    /// several connections for concurrent requests.
+    /// </para>
     /// </summary>
     public sealed class Http1ProtocolHandler : IHttpProtocolHandler
     {
@@ -21,14 +30,28 @@ namespace MVNet.Protocols.Http1
         public async Task<HttpResponse> SendAsync(HttpRequest request, HttpConnection connection,
             HttpSendOptions options, CancellationToken cancellationToken)
         {
+            // Nothing may be reused from an earlier (possibly failed) exchange.
+            connection.IsReusable = false;
+
+            using var lease = await connection.Transport.AcquireExclusiveAsync(cancellationToken).ConfigureAwait(false);
+
             var buffer = await request.GetBytesAsync(cancellationToken).ConfigureAwait(false);
-            await connection.Stream.WriteAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+            await lease.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            await lease.FlushAsync(cancellationToken).ConfigureAwait(false);
 
             options.RawRequests?.Add(buffer);
 
-            return await new HttpResponseBuilder()
-                .GetResponseAsync(request, connection.Stream, options.ReadResponseContent, cancellationToken)
+            var reader = new TransportReadBuffer(lease);
+            var builder = new HttpResponseBuilder();
+            var response = await builder
+                .GetResponseAsync(request, reader, options.ReadResponseContent, cancellationToken)
                 .ConfigureAwait(false);
+
+            // The connection may only go back to the pool when the request did not ask for it to be closed and the
+            // response was complete and framed exactly (see HttpResponseBuilder).
+            connection.IsReusable = builder.IsConnectionReusable && request.RequestsKeepAlive();
+
+            return response;
         }
     }
 }

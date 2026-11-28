@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using MVNet.Transport;
 
 namespace MVNet.Protocols.Http2
 {
@@ -57,19 +58,21 @@ namespace MVNet.Protocols.Http2
 
     /// <summary>
     /// Reads frames from the connection (RFC 9113, section 4.1).
+    /// It reads through a <see cref="TransportLease"/> that the connection-level reader loop holds for its whole
+    /// lifetime, so no other component can consume bytes in the middle of a frame.
     /// </summary>
     internal sealed class Http2FrameReader
     {
         public const int HeaderLength = 9;
 
-        private readonly Stream stream;
+        private readonly TransportLease lease;
         private readonly byte[] header = new byte[HeaderLength];
 
-        public Http2FrameReader(Stream stream) => this.stream = stream;
+        public Http2FrameReader(TransportLease lease) => this.lease = lease;
 
         public async ValueTask<Http2Frame> ReadAsync(int maxPayloadLength, CancellationToken cancellationToken)
         {
-            await stream.ReadExactlyAsync(header.AsMemory(), cancellationToken).ConfigureAwait(false);
+            await lease.ReadExactlyAsync(header.AsMemory(), cancellationToken).ConfigureAwait(false);
 
             int length = (header[0] << 16) | (header[1] << 8) | header[2];
             var type = (Http2FrameType)header[3];
@@ -85,7 +88,7 @@ namespace MVNet.Protocols.Http2
             var payload = length == 0 ? Array.Empty<byte>() : new byte[length];
             if (length > 0)
             {
-                await stream.ReadExactlyAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
+                await lease.ReadExactlyAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
             }
 
             return new Http2Frame(type, flags, streamId, payload);
@@ -94,20 +97,53 @@ namespace MVNet.Protocols.Http2
 
     /// <summary>
     /// Serializes frames into a buffer so that several of them can be sent with a single write.
+    /// <para>
+    /// Every member must be called while holding the lock of the owning <see cref="Http2Connection"/>. The buffer
+    /// is the single source of the wire order: frames are appended atomically, which guarantees that a HEADERS
+    /// frame is never separated from its CONTINUATION frames by frames of another stream, and that the HPACK
+    /// encoder state matches the order in which header blocks are written.
+    /// </para>
     /// </summary>
     internal sealed class Http2FrameWriter
     {
-        private readonly Stream stream;
         private readonly MemoryStream buffer = new();
-
-        public Http2FrameWriter(Stream stream) => this.stream = stream;
 
         public bool HasPending => buffer.Length > 0;
 
+        public int Length => (int)buffer.Length;
+
         /// <summary>
-        /// The bytes that will be sent by the next <see cref="FlushAsync"/>.
+        /// The bytes that will be sent by the next flush.
         /// </summary>
         public byte[] PeekPending() => buffer.ToArray();
+
+        /// <summary>
+        /// A copy of <paramref name="count"/> bytes that were appended starting at <paramref name="start"/>.
+        /// </summary>
+        public byte[] Snapshot(int start, int count)
+        {
+            if (count <= 0)
+            {
+                return Array.Empty<byte>();
+            }
+
+            return buffer.GetBuffer().AsSpan(start, count).ToArray();
+        }
+
+        /// <summary>
+        /// Removes and returns everything that is buffered, so it can be written outside the lock.
+        /// </summary>
+        public byte[] TakePending()
+        {
+            if (buffer.Length == 0)
+            {
+                return Array.Empty<byte>();
+            }
+
+            var data = buffer.ToArray();
+            buffer.SetLength(0);
+            return data;
+        }
 
         public void AppendRaw(ReadOnlySpan<byte> data) => buffer.Write(data);
 
@@ -145,25 +181,6 @@ namespace MVNet.Protocols.Http2
             BinaryPrimitives.WriteUInt32BigEndian(payload, (uint)lastStreamId & 0x7FFFFFFF);
             BinaryPrimitives.WriteUInt32BigEndian(payload.Slice(4), (uint)error);
             Append(Http2FrameType.GoAway, Http2FrameFlags.None, 0, payload);
-        }
-
-        public async Task FlushAsync(CancellationToken cancellationToken)
-        {
-            if (buffer.Length == 0)
-            {
-                return;
-            }
-
-            var data = new ReadOnlyMemory<byte>(buffer.GetBuffer(), 0, (int)buffer.Length);
-            try
-            {
-                await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                buffer.SetLength(0);
-            }
         }
     }
 }

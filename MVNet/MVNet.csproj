@@ -4,20 +4,25 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyVersion></AssemblyVersion>
-    <FileVersion></FileVersion>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
-    <Version>3.0</Version>
-    <PackageReadmeFile></PackageReadmeFile>
-    <Authors>Soheil MV</Authors>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Authors>Soheil Jashnsaz</Authors>
     <Company>MVSoft</Company>
-    <Description>HTTP and HTTPS library.</Description>
-    <Copyright>© 2022-2023 MVSoft. All rights reserved.</Copyright>
+    <Description>Lightweight, high-control HTTP/1.1 and HTTP/2 library for .NET</Description>
+    <Copyright>Copyright (c) 2020-2026 Soheil Jashnsaz.</Copyright>
     <PackageProjectUrl>https://github.com/SoheilMV/MVNet</PackageProjectUrl>
     <RepositoryUrl>https://github.com/SoheilMV/MVNet</RepositoryUrl>
     <RepositoryType>Git</RepositoryType>
     <PackageTags>http,https,http2,hpack,net,request,response,proxy,socks4,socks4a,socks5,azadi</PackageTags>
+	<Version>4.0.0</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\README.md">
+      <Pack>True</Pack>
+      <PackagePath>\</PackagePath>
+    </None>
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="hpack" Version="1.5.1" />

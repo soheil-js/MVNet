@@ -127,10 +127,30 @@ namespace MVNet
         public DecompressionMethods AutomaticDecompression => DecompressionMethods.GZip | DecompressionMethods.Deflate;
 
         /// <summary>
-        /// Gets or sets delegate to verifies the remote Secure Sockets Layer (SSL) 
-        /// certificate used for authentication.
+        /// Gets or sets the delegate that verifies the TLS certificate of the server.
+        /// <para>
+        /// The default is <c>null</c>, which leaves the validation to <see cref="SslStream"/>, so the normal platform
+        /// rules apply: the chain has to lead to a trusted root, the certificate has to be valid right now, and its
+        /// subject alternative names have to match the host of the request. A certificate that fails those rules
+        /// makes the request fail with a <see cref="ProxyException"/> whose inner exception is the
+        /// <see cref="AuthenticationException"/> reported by the TLS stack.
+        /// </para>
+        /// <para>
+        /// Setting this callback <b>replaces</b> the platform validation: from then on the return value of the
+        /// delegate is the only thing that decides whether the connection is accepted. Returning <c>true</c>
+        /// unconditionally disables certificate validation and removes the only protection against a man in the
+        /// middle, so every https request of this client can be intercepted, read and modified by anyone on the
+        /// network path. Only do that for a server whose certificate you control (a test server, or a pinned self
+        /// signed certificate), and inside the callback prefer inspecting <c>sslPolicyErrors</c>, the presented
+        /// chain and the host name instead of accepting everything.
+        /// </para>
+        /// <para>
+        /// The callback (or the default validation) is used for every TLS connection, including the ones opened
+        /// through a proxy: the proxy only transports the TLS bytes, and the certificate that is validated is
+        /// always the certificate of the origin server.
+        /// </para>
         /// </summary>
-        public RemoteCertificateValidationCallback ServerCertificateCustomValidationCallback { get; set; }
+        public RemoteCertificateValidationCallback? ServerCertificateCustomValidationCallback { get; set; }
 
         public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -152,9 +172,6 @@ namespace MVNet
 
             rawRequests = new SynchronizedCollection<byte[]>(RawRequests);
             ConnectionPool = new HttpConnectionPool(Protocols, CreateConnectionAsync);
-
-            if(ServerCertificateCustomValidationCallback == null)
-                ServerCertificateCustomValidationCallback = (sender, certification, chain, sslPolicyErrors) => { return true; };
         }
 
         /// <summary>

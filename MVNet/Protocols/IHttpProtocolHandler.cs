@@ -4,7 +4,7 @@ namespace MVNet.Protocols
     /// Implements one version of the HTTP protocol (HTTP/1.1, HTTP/2, ...).
     /// <para>
     /// This is the extension point for new protocol versions: implement this interface and register
-    /// the handler with <see cref="HttpClient.Protocols"/>. <see cref="HttpClient"/> takes care of
+    /// the handler with <see cref="FetchClient.Protocols"/>. <see cref="FetchClient"/> takes care of
     /// connecting, TLS and ALPN negotiation, and then hands the established <see cref="HttpConnection"/>
     /// to the handler that was selected.
     /// </para>
@@ -18,7 +18,7 @@ namespace MVNet.Protocols
 
         /// <summary>
         /// The protocol version implemented by this handler (1.1, 2.0, 3.0, ...).
-        /// It is matched against <see cref="HttpRequest.Version"/> and <see cref="HttpClient.VersionPolicy"/>.
+        /// It is matched against <see cref="HttpRequest.Version"/> and <see cref="FetchClient.VersionPolicy"/>.
         /// Only one handler per major version can be registered.
         /// </summary>
         Version Version { get; }

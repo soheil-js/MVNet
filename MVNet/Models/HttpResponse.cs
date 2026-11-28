@@ -3,7 +3,7 @@
 namespace MVNet
 {
     /// <summary>
-    /// An HTTP response obtained with a <see cref="HttpClient"/>.
+    /// An HTTP response obtained with a <see cref="FetchClient"/>.
     /// </summary>
     public class HttpResponse : IDisposable
     {

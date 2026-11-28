@@ -4,7 +4,7 @@ using System.Text;
 namespace MVNet
 {
     /// <summary>
-    /// An HTTP request that can be sent using a <see cref="HttpClient"/>.
+    /// An HTTP request that can be sent using a <see cref="FetchClient"/>.
     /// </summary>
     public class HttpRequest : IDisposable
     {
@@ -15,14 +15,13 @@ namespace MVNet
         public bool AbsoluteUriInFirstLine { get; set; } = false;
 
         /// <summary>
-        /// The HTTP version to use. Defaults to 1.1.
+        /// The HTTP version to use. Defaults to 2.0.
         /// <para>
-        /// Set it to <c>2.0</c> (<see cref="HttpVersion.Version20"/>) to use HTTP/2. How the final protocol
-        /// is chosen depends on <see cref="HttpClient.VersionPolicy"/>: with the default policy
+        /// is chosen depends on <see cref="FetchClient.VersionPolicy"/>: with the default policy
         /// the client offers HTTP/2 via ALPN and falls back to HTTP/1.1 if the server does not support it.
         /// </para>
         /// </summary>
-        public Version Version { get; set; } = new(1, 1);
+        public Version Version { get; set; } = HttpVersion.Version20;
 
         /// <summary>
         /// The HTTP method to use.

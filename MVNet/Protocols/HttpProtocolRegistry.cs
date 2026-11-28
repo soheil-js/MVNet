@@ -4,9 +4,9 @@ using System.Text;
 namespace MVNet.Protocols
 {
     /// <summary>
-    /// The set of HTTP protocol versions a <see cref="HttpClient"/> can speak.
+    /// The set of HTTP protocol versions a <see cref="FetchClient"/> can speak.
     /// It decides which handlers are eligible for a request (<see cref="HttpRequest.Version"/> combined with
-    /// <see cref="HttpClient.VersionPolicy"/>), which ALPN ids are offered during the TLS handshake,
+    /// <see cref="FetchClient.VersionPolicy"/>), which ALPN ids are offered during the TLS handshake,
     /// and which handler is used once the server has answered.
     /// </summary>
     public sealed class HttpProtocolRegistry

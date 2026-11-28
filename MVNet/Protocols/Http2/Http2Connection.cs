@@ -41,7 +41,7 @@ namespace MVNet.Protocols.Http2
     /// <summary>
     /// A client side HTTP/2 connection (RFC 9113) that carries exactly one request, on stream 1.
     /// <para>
-    /// This matches how <see cref="HttpClient"/> works (one connection per request). Frames are read and written
+    /// This matches how <see cref="FetchClient"/> works (one connection per request). Frames are read and written
     /// sequentially by the caller, so no locking is needed. Supporting several concurrent streams would mean
     /// replacing the single-stream state below with a stream table, a dedicated read loop and a write lock.
     /// </para>

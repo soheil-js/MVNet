@@ -8,9 +8,9 @@ using System.Security.Authentication;
 namespace MVNet
 {
     /// <summary>
-    /// Custom implementation of an HttpClient.
+    /// Sends HTTP requests and receives responses.
     /// </summary>
-    public class HttpClient : IDisposable
+    public class FetchClient : IDisposable
     {
         private HttpConnection? connection;
 
@@ -128,10 +128,10 @@ namespace MVNet
         #endregion
 
         /// <summary>
-        /// Creates a new instance of <see cref="HttpClient"/> given a <paramref name="proxyClient"/>.
+        /// Creates a new instance of <see cref="FetchClient"/> given a <paramref name="proxyClient"/>.
         /// If <paramref name="proxyClient"/> is null, <see cref="NoProxyClient"/> will be used.
         /// </summary>
-        public HttpClient(ProxyClient? proxyClient = default)
+        public FetchClient(ProxyClient? proxyClient = default)
         {
             Proxy = proxyClient ?? new NoProxyClient();
 

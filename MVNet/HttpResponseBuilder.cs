@@ -1,5 +1,8 @@
+using System.Buffers;
+using System.Globalization;
 using System.Net;
 using System.Text;
+using MVNet.Protocols.Http1;
 using MVNet.Transport;
 
 namespace MVNet
@@ -11,17 +14,28 @@ namespace MVNet
     /// connection can carry another request afterwards: the response must be complete, framed exactly and the
     /// buffer must be empty.
     /// </para>
+    /// <para>
+    /// Body framing follows RFC 9112 section 6.3 and is decided only by the framing headers, never by the presence
+    /// of content metadata: HEAD, 1xx, 204, 304 and a successful CONNECT have no body, everything else is framed by
+    /// <c>Transfer-Encoding: chunked</c>, then by <c>Content-Length</c>, and only then by the end of the connection.
+    /// </para>
     /// </summary>
     internal class HttpResponseBuilder
     {
+        /// <summary>
+        /// The number of interim (1xx) responses that are tolerated before the final response.
+        /// </summary>
+        private const int MaxInterimResponses = 32;
+
         private static readonly byte[] CRLF = Encoding.UTF8.GetBytes("\r\n");
 
         private TransportReadBuffer reader = null!;
         private HttpResponse response = null!;
         private readonly Dictionary<string, List<string>> contentHeaders = new(StringComparer.OrdinalIgnoreCase);
-        private int contentLength = -1;
+        private long contentLength = -1;
         private bool bodyComplete;
         private bool responseWantsClose;
+        private bool protocolSwitch;
 
         /// <summary>
         /// True when the complete response was read and the connection can be used for another exchange.
@@ -35,11 +49,7 @@ namespace MVNet
             bool readResponseContent = true, CancellationToken cancellationToken = default)
         {
             this.reader = reader;
-            contentHeaders.Clear();
-            contentLength = -1;
-            bodyComplete = false;
-            responseWantsClose = false;
-            IsConnectionReusable = false;
+            ResetMessageState();
 
             response = new HttpResponse
             {
@@ -48,17 +58,8 @@ namespace MVNet
 
             try
             {
-                await ReceiveFirstLineAsync(cancellationToken).ConfigureAwait(false);
-                await ReceiveHeadersAsync(cancellationToken).ConfigureAwait(false);
-
-                if (IsHeadRequest(request.Method))
-                {
-                    bodyComplete = true;
-                }
-                else
-                {
-                    await ReceiveContentAsync(readResponseContent, cancellationToken).ConfigureAwait(false);
-                }
+                await ReceiveResponseHeadAsync(cancellationToken).ConfigureAwait(false);
+                await ReceiveContentAsync(request, readResponseContent, cancellationToken).ConfigureAwait(false);
             }
             catch
             {
@@ -70,8 +71,63 @@ namespace MVNet
             return response;
         }
 
+        private void ResetMessageState()
+        {
+            contentHeaders.Clear();
+            contentLength = -1;
+            bodyComplete = false;
+            responseWantsClose = false;
+            protocolSwitch = false;
+            IsConnectionReusable = false;
+        }
+
+        /// <summary>
+        /// Reads the status line and the header block, skipping every interim (1xx) response, until the response that
+        /// actually answers the request was received.
+        /// </summary>
+        private async Task ReceiveResponseHeadAsync(CancellationToken cancellationToken)
+        {
+            for (int interim = 0; ; interim++)
+            {
+                await ReceiveFirstLineAsync(cancellationToken).ConfigureAwait(false);
+                await ReceiveHeadersAsync(cancellationToken).ConfigureAwait(false);
+
+                if (!IsInterimResponse(response.StatusCode))
+                {
+                    return;
+                }
+
+                if (interim >= MaxInterimResponses)
+                {
+                    throw new Http1ProtocolException(
+                        $"The server sent more than {MaxInterimResponses} interim responses to a single request.");
+                }
+
+                // A 1xx response is not the answer of the request (RFC 9110 section 15.2): whatever it announced is
+                // discarded and the next message on the connection is the one that counts. This is what makes
+                // "100 Continue" and "103 Early Hints" transparent to the caller.
+                response.Headers.Clear();
+                contentHeaders.Clear();
+                responseWantsClose = false;
+            }
+        }
+
+        /// <summary>
+        /// 1xx responses are interim, except 101: that one tells the client to stop speaking HTTP on the connection,
+        /// so it is the final message of the HTTP exchange and never an interim one.
+        /// </summary>
+        private static bool IsInterimResponse(HttpStatusCode status)
+        {
+            int code = (int)status;
+
+            return code >= 100 && code < 200 && code != 101;
+        }
+
         private static bool IsHeadRequest(HttpMethod method)
             => string.Equals(method.Method, "HEAD", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsConnectRequest(HttpMethod method)
+            => string.Equals(method.Method, "CONNECT", StringComparison.OrdinalIgnoreCase);
 
         // Parses the first line, for example
         // HTTP/1.1 200 OK
@@ -208,17 +264,27 @@ namespace MVNet
             response.Request.Cookies.Set(response.Request.Uri, value);
         }
 
-        private async Task ReceiveContentAsync(bool readResponseContent, CancellationToken cancellationToken)
+        private async Task ReceiveContentAsync(HttpRequest request, bool readResponseContent,
+            CancellationToken cancellationToken)
         {
-            // A response without any content header carries no body that the caller could use.
-            if (contentHeaders.Count == 0)
+            int status = (int)response.StatusCode;
+            bool successfulConnect = IsConnectRequest(request.Method) && status >= 200 && status < 300;
+
+            // 101 and a successful CONNECT both end the HTTP conversation on this connection: from here on the bytes
+            // belong to another protocol, so the connection can never be pooled as an HTTP connection.
+            if (status == 101 || successfulConnect)
+            {
+                protocolSwitch = true;
+            }
+
+            // No body, whatever the framing headers claim (RFC 9112 section 6.3): HEAD answers the request without
+            // one, 1xx/204/304 never have one, and a successful CONNECT turns the connection into a tunnel.
+            if (IsHeadRequest(request.Method) || status < 200 || status == 204 || status == 304 || successfulConnect)
             {
                 response.Content = new ByteArrayContent(Array.Empty<byte>());
                 bodyComplete = true;
                 return;
             }
-
-            contentLength = GetContentLength();
 
             if (!readResponseContent)
             {
@@ -228,18 +294,19 @@ namespace MVNet
 
             Stream body;
             bool complete;
+            bool chunked = HasChunkedTransferEncoding();
 
-            if (response.Headers.ContainsKey("Transfer-Encoding"))
+            if (chunked)
             {
                 (body, complete) = await ReadChunkedBodyAsync(cancellationToken).ConfigureAwait(false);
             }
-            else if (contentLength > -1)
-            {
-                (body, complete) = await ReadContentLengthBodyAsync(cancellationToken).ConfigureAwait(false);
-            }
             else
             {
-                (body, complete) = await ReadBodyUntilCloseAsync(cancellationToken).ConfigureAwait(false);
+                contentLength = GetContentLength();
+
+                (body, complete) = contentLength >= 0
+                    ? await ReadContentLengthBodyAsync(cancellationToken).ConfigureAwait(false)
+                    : await ReadBodyUntilCloseAsync(cancellationToken).ConfigureAwait(false);
             }
 
             bodyComplete = complete;
@@ -255,8 +322,75 @@ namespace MVNet
 
             foreach (var pair in contentHeaders)
             {
+                // A Content-Length next to Transfer-Encoding contradicts the framing that was actually used, so it
+                // is not exposed as the length of the content the caller received.
+                if (chunked && pair.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 response.Content.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
             }
+        }
+
+        /// <summary>
+        /// True when the last coding of <c>Transfer-Encoding</c> is <c>chunked</c>, which is the only coding that
+        /// defines the framing of the message.
+        /// </summary>
+        private bool HasChunkedTransferEncoding()
+        {
+            if (!response.Headers.TryGetValue("Transfer-Encoding", out var value) || value.Length == 0)
+            {
+                return false;
+            }
+
+            var codings = value.Split(',');
+
+            for (int i = codings.Length - 1; i >= 0; i--)
+            {
+                var coding = codings[i].Trim();
+
+                if (coding.Length == 0)
+                {
+                    continue;
+                }
+
+                return coding.Equals("chunked", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Returns the announced body length, or -1 when the message has no <c>Content-Length</c>. A value that is
+        /// not a non negative number, or conflicting values, are a protocol error instead of a silent fallback to
+        /// "read until the connection closes", which would consume the next response.
+        /// </summary>
+        private long GetContentLength()
+        {
+            if (!contentHeaders.TryGetValue("Content-Length", out var values) || values.Count == 0)
+            {
+                return -1;
+            }
+
+            long length = -1;
+
+            foreach (var value in values)
+            {
+                if (!long.TryParse(value.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
+                {
+                    throw new Http1ProtocolException($"Invalid Content-Length header value: '{value}'.");
+                }
+
+                if (length >= 0 && length != parsed)
+                {
+                    throw new Http1ProtocolException("The response has conflicting Content-Length header values.");
+                }
+
+                length = parsed;
+            }
+
+            return length;
         }
 
         private static async Task<Stream> DecompressAsync(Stream body, string contentEncoding,
@@ -285,17 +419,21 @@ namespace MVNet
 
         private async Task<(Stream Body, bool Complete)> ReadContentLengthBodyAsync(CancellationToken cancellationToken)
         {
-            var body = new MemoryStream(contentLength == -1 ? 0 : contentLength);
-            int remaining = contentLength;
+            var body = new MemoryStream((int)Math.Min(contentLength, 64 * 1024));
+            long remaining = contentLength;
 
             while (remaining > 0)
             {
                 if (reader.Available == 0 && !await reader.ReadMoreAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    return (body, false); // the connection ended before the body was complete
+                    // A body that ends before its announced length is malformed, and the connection is gone anyway:
+                    // reporting success here would hand the caller a silently truncated body.
+                    throw new Http1ProtocolException(
+                        $"The connection was closed after {contentLength - remaining} of the {contentLength} " +
+                        "announced body bytes.");
                 }
 
-                int take = Math.Min(remaining, reader.Available);
+                int take = (int)Math.Min(remaining, reader.Available);
                 body.Write(reader.Memory.Span.Slice(0, take));
                 reader.Advance(take);
                 remaining -= take;
@@ -314,21 +452,27 @@ namespace MVNet
                 {
                     if (reader.Available == 0 && !await reader.ReadMoreAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        return (decoder.DecodedStream, false);
+                        throw new Http1ProtocolException(
+                            "The connection was closed before the chunked body was complete.");
                     }
 
                     int before = reader.Available;
-                    var sequence = new System.Buffers.ReadOnlySequence<byte>(reader.Memory);
+                    var sequence = new ReadOnlySequence<byte>(reader.Memory);
+
                     decoder.Decode(ref sequence);
+
                     reader.Advance(before - (int)sequence.Length);
 
-                    if (!decoder.Finished && reader.Available == before)
+                    if (decoder.Finished)
                     {
-                        // The decoder needs more data to make progress.
-                        if (!await reader.ReadMoreAsync(cancellationToken).ConfigureAwait(false))
-                        {
-                            return (decoder.DecodedStream, false);
-                        }
+                        break;
+                    }
+
+                    if (reader.Available == before &&
+                        !await reader.ReadMoreAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        throw new Http1ProtocolException(
+                            "The connection was closed before the chunked body was complete.");
                     }
                 }
 
@@ -362,7 +506,10 @@ namespace MVNet
 
         private bool ComputeIsConnectionReusable()
         {
-            if (responseWantsClose || !bodyComplete || reader.Available != 0)
+            // Any unconsumed byte means the connection is no longer aligned with a message boundary: the response
+            // framing was wrong, or the peer sent something this client does not understand. Either way the
+            // connection must not carry another request.
+            if (responseWantsClose || protocolSwitch || !bodyComplete || reader.Available != 0)
             {
                 return false;
             }
@@ -380,19 +527,6 @@ namespace MVNet
             // HTTP/1.0 keeps the connection open only when the server explicitly asked for it.
             return response.Headers.TryGetValue("Connection", out var connectionHeader) &&
                    connectionHeader.Contains("keep-alive", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private int GetContentLength()
-        {
-            if (contentHeaders.TryGetValue("Content-Length", out var values))
-            {
-                if (int.TryParse(values[0], out var length))
-                {
-                    return length;
-                }
-            }
-
-            return -1;
         }
     }
 }

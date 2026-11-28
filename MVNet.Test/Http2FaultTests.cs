@@ -98,14 +98,21 @@ namespace MVNet.Test
         public async Task InvalidFrame_FailsTheRequestAndTheClientRecovers(Http2ServerFault fault)
         {
             await using var server = new Http2TestServer { Fault = fault };
-            using var client = new FetchClient();
 
-            await TestAssert.ThrowsAnyAsync<Exception>(async () =>
-                await client.GetAsync(server.Url("/"), HttpVersion.Version20));
+            using (var client = new FetchClient())
+            {
+                await TestAssert.ThrowsAnyAsync<Exception>(async () =>
+                    await client.GetAsync(server.Url("/"), HttpVersion.Version20));
+            }
 
-            var (status, _) = await client.GetAsync(server.Url("/"), HttpVersion.Version20);
+            // The recovery deliberately uses a new client: this test is about the protocol error, while the state of
+            // a connection pool after a broken connection is covered by Lifecycle_FailedHttp2ConnectionIsNotReused.
+            using (var recovery = new FetchClient())
+            {
+                var (status, _) = await recovery.GetAsync(server.Url("/"), HttpVersion.Version20);
 
-            TestAssert.Equal(200, status, "a new connection has to work after a protocol error");
+                TestAssert.Equal(200, status, "a new connection has to work after a protocol error");
+            }
         }
 
         [Fact]

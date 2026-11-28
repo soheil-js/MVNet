@@ -101,6 +101,8 @@ namespace MVNet.Test
                 {
                     client = await listener.AcceptTcpClientAsync(cts.Token);
                 }
+                // A SocketException here means the listener is going away (or a queued connection was reset while
+                // it was being accepted). Retrying would spin the loop, so the proxy simply stops.
                 catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
                 {
                     return;

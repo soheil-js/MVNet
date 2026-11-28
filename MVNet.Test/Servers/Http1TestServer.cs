@@ -117,6 +117,9 @@ namespace MVNet.Test
                 {
                     client = await listener.AcceptTcpClientAsync(cts.Token);
                 }
+                // A SocketException here means the listener is going away (or a queued connection was reset while
+                // it was being accepted). Retrying would spin the loop, so the server simply stops: every test owns
+                // its server and creates a new one for the next scenario.
                 catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
                 {
                     return;
@@ -156,7 +159,9 @@ namespace MVNet.Test
                         }
 
                         var parts = requestLine.Split(' ');
+                        var method = parts.Length > 0 ? parts[0] : "GET";
                         var path = parts.Length > 1 ? parts[1] : "/";
+                        bool isHead = string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
 
                         int contentLength = 0;
                         bool chunked = false;
@@ -257,7 +262,7 @@ namespace MVNet.Test
                                 return;
                             }
 
-                            await WriteResponseAsync(stream, BuildResponse(size, close), cancellationToken);
+                            await WriteResponseAsync(stream, BuildResponse(size, close, isHead), cancellationToken);
                             Interlocked.Increment(ref completedRequests);
                         }
                         finally
@@ -298,7 +303,7 @@ namespace MVNet.Test
             return ssl;
         }
 
-        private byte[] BuildResponse(int size, bool close)
+        private byte[] BuildResponse(int size, bool close, bool omitBody)
         {
             if (ForcedRawResponse != null)
             {
@@ -310,6 +315,12 @@ namespace MVNet.Test
 
             var head = Encoding.ASCII.GetBytes(
                 $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {size}\r\nConnection: {(close ? "close" : "keep-alive")}\r\n\r\n");
+
+            // A HEAD response announces the length of the representation without sending it.
+            if (omitBody)
+            {
+                return head;
+            }
 
             var response = new byte[head.Length + body.Length];
             head.CopyTo(response, 0);

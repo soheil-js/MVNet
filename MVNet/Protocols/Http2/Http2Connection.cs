@@ -66,6 +66,12 @@ namespace MVNet.Protocols.Http2
     /// A request never holds a lock while waiting for its response, so streams make progress independently and the
     /// connection is genuinely multiplexed.
     /// </para>
+    /// <para>
+    /// The lifetime is the state machine of <see cref="Http2ConnectionState"/>: the connection accepts new streams
+    /// until the server sends GOAWAY, then drains the streams it already owns, and finally closes itself (stopping the
+    /// reader, releasing the read lease and raising <see cref="Closed"/>). The pool never disposes a connection that
+    /// still owns streams; it only stops selecting it.
+    /// </para>
     /// </summary>
     internal sealed class Http2Connection : IDisposable
     {
@@ -74,13 +80,27 @@ namespace MVNet.Protocols.Http2
 
         private static ReadOnlySpan<byte> ConnectionPreface => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8;
 
+        /// <summary>
+        /// Where a stream id sits in the stream space of this connection.
+        /// </summary>
+        private enum StreamState
+        {
+            /// <summary>A stream that this connection is still serving.</summary>
+            Open,
+
+            /// <summary>A stream this connection opened earlier and already completed or reset.</summary>
+            Closed,
+
+            /// <summary>A stream id that was never used (or a peer-initiated one, which this client never allows).</summary>
+            Idle
+        }
+
         private readonly TransportConnection transport;
         private readonly Http2Options options;
         private readonly HPackCodec hpack;
         private readonly Http2FrameWriter writer = new();
         private readonly object sync = new();
         private readonly Dictionary<int, Http2Stream> streams = new();
-        private readonly HashSet<int> closedStreams = new();
         private readonly AsyncSignal settingsSignal = new();
         private readonly AsyncSignal sendWindowSignal = new();
         private readonly AsyncSignal streamSlotSignal = new();
@@ -98,10 +118,9 @@ namespace MVNet.Protocols.Http2
         private long connectionReceiveUnacked;
 
         private int nextStreamId = 1;
+        private Http2ConnectionState state = Http2ConnectionState.Accepting;
+        private int goAwayLastStreamId = int.MaxValue;
         private bool settingsReceived;
-        private bool goAwayReceived;
-        private bool shutdownRequested;
-        private bool closed;
         private Exception? closeReason;
         private int started;
         private int disposed;
@@ -122,32 +141,28 @@ namespace MVNet.Protocols.Http2
         public event Action<Http2Connection>? Closed;
 
         /// <summary>
-        /// Whether the connection is closed (or closing).
+        /// The lifecycle state of the connection.
         /// </summary>
-        public bool IsClosed
+        internal Http2ConnectionState State
         {
             get
             {
                 lock (sync)
                 {
-                    return closed;
+                    return state;
                 }
             }
         }
 
         /// <summary>
+        /// Whether the connection is closed (or closing).
+        /// </summary>
+        public bool IsClosed => State == Http2ConnectionState.Closed;
+
+        /// <summary>
         /// Whether a new stream may still be opened on this connection.
         /// </summary>
-        public bool CanOpenStream
-        {
-            get
-            {
-                lock (sync)
-                {
-                    return !closed && !goAwayReceived;
-                }
-            }
-        }
+        public bool CanOpenStream => State == Http2ConnectionState.Accepting;
 
         /// <summary>
         /// Sends the connection preface and starts the connection-level frame reader.
@@ -209,6 +224,16 @@ namespace MVNet.Protocols.Http2
                 lock (sync)
                 {
                     ThrowIfClosed();
+
+                    if (state != Http2ConnectionState.Accepting)
+                    {
+                        // GOAWAY arrived: the server will never process a new stream on this connection. Nothing was
+                        // written, so the request provably did not run and may be sent again elsewhere. No retry
+                        // policy is applied here: the caller decides.
+                        throw new Http2Exception(Http2ErrorCode.RefusedStream,
+                            "The connection is draining after GOAWAY and cannot carry new streams.",
+                            isConnectionError: true, streamId: 0, isRetryable: true);
+                    }
 
                     if (streams.Count < peerMaxConcurrentStreams)
                     {
@@ -334,23 +359,31 @@ namespace MVNet.Protocols.Http2
         private async Task ResetStreamAsync(Http2Stream stream)
         {
             bool send = false;
+            bool drained;
 
             lock (sync)
             {
                 if (!stream.Completed && streams.Remove(stream.Id))
                 {
                     stream.Completed = true;
-                    RememberClosedStream(stream.Id);
-                    send = !closed;
+                    send = state != Http2ConnectionState.Closed;
 
                     if (send)
                     {
                         writer.AppendRstStream(stream.Id, Http2ErrorCode.Cancel);
                     }
                 }
+
+                drained = IsDrainCompletedCore();
             }
 
             streamSlotSignal.Signal();
+
+            if (drained)
+            {
+                // The last stream of a draining connection is gone: stop the reader, which releases the lease.
+                CancelLifetime();
+            }
 
             if (!send)
             {
@@ -558,7 +591,20 @@ namespace MVNet.Protocols.Http2
                         throw new IOException("The server closed the HTTP/2 connection.", ex);
                     }
 
-                    if (!await DispatchAsync(reader, frame).ConfigureAwait(false))
+                    bool keepReading;
+
+                    try
+                    {
+                        keepReading = await DispatchAsync(reader, frame).ConfigureAwait(false);
+                    }
+                    catch (Http2Exception ex) when (!ex.IsConnectionError)
+                    {
+                        // RFC 9113, 5.4.2: a stream error affects exactly one stream. The failing stream is reported
+                        // to its request with RST_STREAM, every other stream (and the connection) keeps running.
+                        keepReading = await FailStreamWithResetAsync(ex).ConfigureAwait(false);
+                    }
+
+                    if (!keepReading || IsDrainCompleted())
                     {
                         break;
                     }
@@ -579,6 +625,8 @@ namespace MVNet.Protocols.Http2
             }
             finally
             {
+                // Releasing the lease before closing the connection is what lets the pool dispose the transport
+                // without stealing a read that the reader still owns.
                 lease?.Dispose();
                 CloseConnection(new IOException("The HTTP/2 connection was closed."));
             }
@@ -648,12 +696,46 @@ namespace MVNet.Protocols.Http2
                 await FlushAsync(lifetime.Token).ConfigureAwait(false);
             }
 
-            if (keepReading && Volatile.Read(ref shutdownRequested) && IsClosed)
+            return keepReading;
+        }
+
+        /// <summary>
+        /// Reports a stream level error to its stream only: the stream is failed and reset, and the connection is
+        /// left untouched so unrelated streams keep making progress.
+        /// </summary>
+        private async Task<bool> FailStreamWithResetAsync(Http2Exception error)
+        {
+            bool found = false;
+
+            lock (sync)
             {
-                keepReading = false;
+                if (state != Http2ConnectionState.Closed && error.StreamId != 0 &&
+                    streams.TryGetValue(error.StreamId, out var stream))
+                {
+                    FailStreamCore(stream, error);
+
+                    // Tell the server that the stream is over, so it stops sending frames for it.
+                    writer.AppendRstStream(error.StreamId, error.ErrorCode);
+                    found = true;
+                }
             }
 
-            return keepReading;
+            if (found)
+            {
+                streamSlotSignal.Signal();
+
+                try
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    await FlushAsync(timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // The stream error is already reported to its request; a broken connection ends the read loop.
+                }
+            }
+
+            return !IsClosed;
         }
 
         private async Task<byte[]> ReadHeaderBlockAsync(Http2FrameReader reader, Http2Frame frame)
@@ -853,8 +935,9 @@ namespace MVNet.Protocols.Http2
                     throw ConnectionError(Http2ErrorCode.ProtocolError, "WINDOW_UPDATE with an increment of 0.");
                 }
 
+                // A zero increment on a stream is a stream error: it must not close the connection (RFC 9113, 6.9).
                 throw new Http2Exception(Http2ErrorCode.ProtocolError, "WINDOW_UPDATE with an increment of 0.",
-                    isConnectionError: false);
+                    isConnectionError: false, streamId: frame.StreamId);
             }
 
             lock (sync)
@@ -874,11 +957,17 @@ namespace MVNet.Protocols.Http2
 
                     if (stream.SendWindow > int.MaxValue)
                     {
+                        // Flow control is enforced per stream, so this only breaks this stream.
                         throw new Http2Exception(Http2ErrorCode.FlowControlError, "Stream window overflow.",
-                            isConnectionError: false);
+                            isConnectionError: false, streamId: frame.StreamId);
                     }
                 }
-                // else: a stream we don't know (e.g. already closed): ignore
+                else if (GetStreamStateCore(frame.StreamId) == StreamState.Idle)
+                {
+                    throw ConnectionError(Http2ErrorCode.ProtocolError,
+                        $"Received WINDOW_UPDATE for idle stream {frame.StreamId}.");
+                }
+                // else: a stream that is already closed: a late WINDOW_UPDATE is harmless, ignore it
             }
 
             sendWindowSignal.SignalAll();
@@ -892,11 +981,12 @@ namespace MVNet.Protocols.Http2
             lock (sync)
             {
                 var payload = frame.Payload.AsSpan();
-                bool known = streams.TryGetValue(frame.StreamId, out var stream);
+                var streamState = GetStreamStateCore(frame.StreamId);
 
-                if (!known && !(frame.StreamId != 0 && closedStreams.Contains(frame.StreamId)))
+                if (streamState == StreamState.Idle)
                 {
-                    throw ConnectionError(Http2ErrorCode.ProtocolError, $"Received DATA for stream {frame.StreamId}.");
+                    throw ConnectionError(Http2ErrorCode.ProtocolError,
+                        $"Received DATA for idle stream {frame.StreamId}.");
                 }
 
                 // Flow control counts the whole payload, padding included, and it always has to be given back:
@@ -904,9 +994,17 @@ namespace MVNet.Protocols.Http2
                 // Otherwise the window would shrink permanently and every other stream would stall.
                 connectionReceiveUnacked += payload.Length;
 
-                if (known)
+                if (streamState == StreamState.Closed)
                 {
-                    if (!stream!.FinalHeadersReceived)
+                    // A late frame of a stream that already completed or was reset. Its id stays known for the whole
+                    // lifetime of the connection, so it is discarded instead of being treated as a protocol error.
+                    windowUpdate = AppendWindowUpdatesCore();
+                }
+                else
+                {
+                    var stream = streams[frame.StreamId];
+
+                    if (!stream.FinalHeadersReceived)
                     {
                         throw ConnectionError(Http2ErrorCode.ProtocolError, "Received DATA before the response headers.");
                     }
@@ -943,9 +1041,9 @@ namespace MVNet.Protocols.Http2
                     {
                         stream.ReceiveUnacked += payload.Length;
                     }
-                }
 
-                windowUpdate = AppendWindowUpdatesCore();
+                    windowUpdate = AppendWindowUpdatesCore();
+                }
             }
 
             if (completed)
@@ -990,12 +1088,13 @@ namespace MVNet.Protocols.Http2
             {
                 if (!streams.TryGetValue(streamId, out var stream))
                 {
-                    if (closedStreams.Contains(streamId))
+                    if (GetStreamStateCore(streamId) == StreamState.Closed)
                     {
-                        return false; // HPACK was kept in sync above, nothing else to do
+                        // HPACK was kept in sync above; a late header block of a finished stream is ignored.
+                        return false;
                     }
 
-                    throw ConnectionError(Http2ErrorCode.ProtocolError, $"Received HEADERS for stream {streamId}.");
+                    throw ConnectionError(Http2ErrorCode.ProtocolError, $"Received HEADERS for idle stream {streamId}.");
                 }
 
                 if (stream.FinalHeadersReceived)
@@ -1068,7 +1167,6 @@ namespace MVNet.Protocols.Http2
                             // The caller is only interested in the headers: cancel the stream right away.
                             stream.Completed = true;
                             streams.Remove(stream.Id);
-                            RememberClosedStream(stream.Id);
                             stream.Completion.TrySetResult(BuildResponse(stream));
                             writer.AppendRstStream(stream.Id, Http2ErrorCode.Cancel);
                             completed = true;
@@ -1104,8 +1202,15 @@ namespace MVNet.Protocols.Http2
             {
                 if (streams.TryGetValue(frame.StreamId, out var stream))
                 {
+                    // REFUSED_STREAM is the one reset that guarantees the request never ran.
                     FailStreamCore(stream, new Http2Exception(code, "The server reset the stream.",
-                        isConnectionError: false));
+                        isConnectionError: false, streamId: frame.StreamId,
+                        isRetryable: code == Http2ErrorCode.RefusedStream));
+                }
+                else if (GetStreamStateCore(frame.StreamId) == StreamState.Idle)
+                {
+                    throw ConnectionError(Http2ErrorCode.ProtocolError,
+                        $"Received RST_STREAM for idle stream {frame.StreamId}.");
                 }
             }
 
@@ -1131,22 +1236,32 @@ namespace MVNet.Protocols.Http2
 
             lock (sync)
             {
-                goAwayReceived = true;
+                if (state == Http2ConnectionState.Closed)
+                {
+                    return false;
+                }
+
+                // Accepting -> Draining. The connection is deliberately not closed here: the streams the server
+                // accepted keep running and only the drain completion closes it.
+                state = Http2ConnectionState.Draining;
+                goAwayLastStreamId = Math.Min(goAwayLastStreamId, lastStreamId);
 
                 foreach (var id in streams.Keys.ToArray())
                 {
-                    if (id <= lastStreamId || !streams.TryGetValue(id, out var stream))
+                    if (id <= goAwayLastStreamId || !streams.TryGetValue(id, out var stream))
                     {
                         continue;
                     }
 
-                    // The server did not (and will not) process this stream
+                    // The server processed no frame of this stream, so the request provably did not run and may be
+                    // sent again on another connection (RFC 9113, 6.8). No retry policy is applied here.
                     FailStreamCore(stream, new Http2Exception(code,
-                        $"The server sent GOAWAY (last stream id {lastStreamId}) without processing stream {id}.",
-                        isConnectionError: false));
+                        $"The server sent GOAWAY (last stream id {goAwayLastStreamId}) without processing stream {id}.",
+                        isConnectionError: false, streamId: id, isRetryable: true));
                 }
 
-                // Streams the server already accepted may still complete; if there is none, close the connection.
+                // Streams the server accepted (ids up to the last stream id) may still complete; if there is none,
+                // the drain is already complete and the reader stops right away.
                 keepReading = streams.Count > 0;
             }
 
@@ -1166,6 +1281,30 @@ namespace MVNet.Protocols.Http2
                 Body = stream.ReadBody ? stream.Body : null
             };
 
+        /// <summary>
+        /// The stream space of a client connection is the increasing sequence of odd ids it allocates, so the id alone
+        /// tells whether a frame belongs to an open, a closed or a never used stream. Deriving this from
+        /// <see cref="nextStreamId"/> keeps the answer correct for the whole lifetime of the connection, which a
+        /// bounded set of remembered ids cannot (a full set would have to forget ids and turn late frames of closed
+        /// streams into connection errors).
+        /// </summary>
+        private StreamState GetStreamStateCore(int streamId)
+        {
+            if (streamId <= 0 || (streamId & 1) == 0)
+            {
+                // Stream 0 carries the connection itself; even ids are server-initiated streams, which this client
+                // never allows (SETTINGS_ENABLE_PUSH = 0).
+                return StreamState.Idle;
+            }
+
+            if (streams.ContainsKey(streamId))
+            {
+                return StreamState.Open;
+            }
+
+            return streamId < nextStreamId ? StreamState.Closed : StreamState.Idle;
+        }
+
         private void CompleteStreamCore(Http2Stream stream, Http2Response response)
         {
             if (stream.Completed)
@@ -1175,13 +1314,7 @@ namespace MVNet.Protocols.Http2
 
             stream.Completed = true;
             streams.Remove(stream.Id);
-            RememberClosedStream(stream.Id);
             stream.Completion.TrySetResult(response);
-
-            if (goAwayReceived && streams.Count == 0)
-            {
-                Volatile.Write(ref shutdownRequested, true);
-            }
         }
 
         private void FailStreamCore(Http2Stream stream, Exception reason)
@@ -1193,18 +1326,7 @@ namespace MVNet.Protocols.Http2
 
             stream.Completed = true;
             streams.Remove(stream.Id);
-            RememberClosedStream(stream.Id);
             stream.Completion.TrySetException(reason);
-        }
-
-        private void RememberClosedStream(int streamId)
-        {
-            if (closedStreams.Count > 1024)
-            {
-                closedStreams.Clear();
-            }
-
-            closedStreams.Add(streamId);
         }
 
         private void FailStreamsCore(Exception reason)
@@ -1221,6 +1343,22 @@ namespace MVNet.Protocols.Http2
             streams.Clear();
         }
 
+        /// <summary>
+        /// Whether a draining connection has nothing left to serve. The read loop uses this to stop as soon as the
+        /// last stream of a GOAWAY connection is done, which releases the read lease and closes the connection.
+        /// </summary>
+        private bool IsDrainCompleted()
+        {
+            lock (sync)
+            {
+                return IsDrainCompletedCore();
+            }
+        }
+
+        private bool IsDrainCompletedCore()
+            => state == Http2ConnectionState.Closed ||
+               (state == Http2ConnectionState.Draining && streams.Count == 0);
+
         #endregion
 
         #region Lifetime
@@ -1231,28 +1369,20 @@ namespace MVNet.Protocols.Http2
 
             lock (sync)
             {
-                raise = !closed;
+                raise = state != Http2ConnectionState.Closed;
                 if (raise)
                 {
                     closeReason = reason;
                 }
 
-                closed = true;
-                goAwayReceived = true;
+                state = Http2ConnectionState.Closed;
                 FailStreamsCore(closeReason ?? reason);
             }
 
             settingsSignal.SignalAll();
             sendWindowSignal.SignalAll();
             streamSlotSignal.SignalAll();
-
-            try
-            {
-                lifetime.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
+            CancelLifetime();
 
             if (raise)
             {
@@ -1260,9 +1390,24 @@ namespace MVNet.Protocols.Http2
             }
         }
 
+        /// <summary>
+        /// Aborts the pending frame read so the reader exits and releases its lease, without closing the connection
+        /// from inside a frame handler.
+        /// </summary>
+        private void CancelLifetime()
+        {
+            try
+            {
+                lifetime.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
         private void ThrowIfClosed()
         {
-            if (closed)
+            if (state == Http2ConnectionState.Closed)
             {
                 throw new IOException("The HTTP/2 connection is closed.",
                     closeReason ?? new IOException("The connection is no longer usable."));

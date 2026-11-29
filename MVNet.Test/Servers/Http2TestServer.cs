@@ -30,7 +30,16 @@ namespace MVNet.Test
         OversizedDataFrame,
 
         /// <summary>An unknown frame type, which the client has to ignore.</summary>
-        UnknownFrameType
+        UnknownFrameType,
+
+        /// <summary>A DATA frame for stream 1, which the client completed long before the fault fires.</summary>
+        DataOnClosedStream,
+
+        /// <summary>A DATA frame for a stream id the client never opened (the "idle" state of RFC 9113, 5.1).</summary>
+        DataOnIdleStream,
+
+        /// <summary>A stream level WINDOW_UPDATE error (an increment of 0) on the stream that is being served.</summary>
+        StreamWindowUpdateZero
     }
 
     /// <summary>
@@ -40,12 +49,15 @@ namespace MVNet.Test
     /// </summary>
     internal sealed class Http2TestServer : IAsyncDisposable
     {
+        private const uint RefusedStream = 7;
+
         private static ReadOnlySpan<byte> Preface => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8;
 
         private readonly TcpListener listener;
         private readonly CancellationTokenSource cts = new();
         private readonly Task acceptLoop;
         private int acceptedConnections;
+        private int activeConnections;
         private int activeStreams;
         private int maxConcurrentStreams;
         private int completedRequests;
@@ -66,6 +78,12 @@ namespace MVNet.Test
         public string Url(string path) => $"{Scheme}://127.0.0.1:{Port}{path}";
 
         public int AcceptedConnections => Volatile.Read(ref acceptedConnections);
+
+        /// <summary>
+        /// The connections that are still open, which proves that the client disposed a connection (and released the
+        /// socket and its read lease) instead of only stopping to use it.
+        /// </summary>
+        public int ActiveConnections => Volatile.Read(ref activeConnections);
 
         public int MaxConcurrentStreams => Volatile.Read(ref maxConcurrentStreams);
 
@@ -99,6 +117,13 @@ namespace MVNet.Test
         /// The last stream id reported in the GOAWAY frame. Streams with a higher id are failed by the client.
         /// </summary>
         public int GoAwayLastStreamId { get; set; }
+
+        /// <summary>
+        /// After this many HEADERS frames have been received on a connection the server sends GOAWAY before it
+        /// answers any of them. Together with <see cref="GoAwayLastStreamId"/> this makes the graceful drain cases
+        /// deterministic: the streams are already open when the client learns about the GOAWAY.
+        /// </summary>
+        public int? GoAwayAfterHeaders { get; set; }
 
         /// <summary>
         /// The error code of the GOAWAY frame. Zero is NO_ERROR.
@@ -214,6 +239,7 @@ namespace MVNet.Test
         private async Task HandleConnectionAsync(TcpClient client, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref acceptedConnections);
+            Interlocked.Increment(ref activeConnections);
 
             try
             {
@@ -227,6 +253,10 @@ namespace MVNet.Test
             catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException
                 or ObjectDisposedException or AuthenticationException)
             {
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeConnections);
             }
         }
 
@@ -293,7 +323,10 @@ namespace MVNet.Test
             private readonly Http2TestServer server;
             private readonly CancellationToken cancellationToken;
             private readonly SemaphoreSlim sendLock = new(1, 1);
+            private int headersReceived;
             private int responsesSent;
+            private int highestStreamId;
+            private int goAwayLastStreamId;
             private bool goAwaySent;
             private bool goAwayPending;
 
@@ -362,6 +395,11 @@ namespace MVNet.Test
 
                         case 1: // HEADERS
                         {
+                            if (streamId > highestStreamId)
+                            {
+                                highestStreamId = streamId;
+                            }
+
                             bool endHeaders = (flags & 0x4) != 0;
 
                             while (!endHeaders)
@@ -383,15 +421,25 @@ namespace MVNet.Test
                                 endHeaders = (flags & 0x4) != 0;
                             }
 
+                            if (server.GoAwayAfterHeaders is int goAwayLimit && !goAwaySent &&
+                                ++headersReceived >= goAwayLimit)
+                            {
+                                goAwayLastStreamId = server.GoAwayLastStreamId;
+                                goAwaySent = true;
+
+                                await SendGoAwayAsync();
+                            }
+
                             var fault = server.ConsumeFault();
 
                             if (fault != Http2ServerFault.None)
                             {
                                 await ApplyFaultAsync(fault, streamId);
 
-                                if (fault == Http2ServerFault.UnknownFrameType)
+                                if (fault is Http2ServerFault.UnknownFrameType or Http2ServerFault.DataOnClosedStream)
                                 {
-                                    // The client has to ignore it, so the stream still gets its response.
+                                    // The client has to ignore the injected frame, so the stream still gets its
+                                    // response and the test can prove that the connection survived.
                                     _ = RespondAsync(streamId);
                                 }
 
@@ -446,6 +494,22 @@ namespace MVNet.Test
                     case Http2ServerFault.UnknownFrameType:
                         await SendFrameAsync(0xEE, 0, 0, new byte[3]);
                         break;
+
+                    case Http2ServerFault.DataOnClosedStream:
+                        // Stream 1 is the first stream the client ever opened, so it was closed long ago.
+                        await SendFrameAsync(0, 0, 1, new byte[4]);
+                        break;
+
+                    case Http2ServerFault.DataOnIdleStream:
+                        // Above every stream the client opened: DATA on an idle stream is a connection error.
+                        await SendFrameAsync(0, 0, highestStreamId + 2, new byte[4]);
+                        break;
+
+                    case Http2ServerFault.StreamWindowUpdateZero:
+                        // A zero increment on a stream is a stream error: the request has to fail while every other
+                        // stream and the connection survive.
+                        await SendFrameAsync(8, 0, streamId, new byte[4]);
+                        break;
                 }
             }
 
@@ -460,9 +524,12 @@ namespace MVNet.Test
                         await Task.Delay(server.Delay, cancellationToken);
                     }
 
-                    // After GOAWAY the connection is draining: already opened streams get nothing more.
-                    if (goAwaySent)
+                    // After a graceful GOAWAY the streams up to the announced last stream id are still fully
+                    // answered while anything above it is refused, which is what real servers do. The client has to
+                    // complete the former and treat the latter as retryable.
+                    if (goAwaySent && streamId > goAwayLastStreamId)
                     {
+                        await SendFrameAsync(3, 0, streamId, UInt32(RefusedStream));
                         return;
                     }
 
@@ -513,6 +580,9 @@ namespace MVNet.Test
 
                     if (goAwayPending && !goAwaySent)
                     {
+                        // The announced id has to be visible before the flag, otherwise a stream that is finishing
+                        // concurrently would be judged against the default of 0.
+                        goAwayLastStreamId = server.GoAwayLastStreamId;
                         goAwaySent = true;
 
                         try
@@ -529,7 +599,7 @@ namespace MVNet.Test
 
             private Task SendGoAwayAsync()
             {
-                int lastStreamId = server.GoAwayLastStreamId;
+                int lastStreamId = goAwayLastStreamId;
                 var payload = new byte[8];
 
                 BinaryPrimitives.WriteUInt32BigEndian(payload, (uint)lastStreamId & 0x7FFFFFFF);

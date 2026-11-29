@@ -81,6 +81,9 @@ namespace MVNet
             {
                 if (waiters.Count == 0)
                 {
+                    // Remember the signal: without this, a waiter that registers right after this call sleeps
+                    // through the event it was supposed to observe (a lost wakeup) until its own timeout fires.
+                    signaled = true;
                     return;
                 }
 

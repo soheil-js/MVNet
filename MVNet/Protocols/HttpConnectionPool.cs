@@ -518,6 +518,8 @@ namespace MVNet.Protocols
         {
             lock (sync)
             {
+                // A connection that received GOAWAY (draining) or closed can no longer carry a new stream: it is
+                // never selected, but it keeps serving the streams it already owns until they are done.
                 if (multiplexed is { } current &&
                     !current.Connection.IsDisposed &&
                     !current.Http2.IsClosed &&
@@ -536,9 +538,22 @@ namespace MVNet.Protocols
         {
             lock (sync)
             {
-                if (multiplexed is not null)
+                if (multiplexed is { } current)
                 {
-                    return false;
+                    bool usable = !current.Connection.IsDisposed && !current.Http2.IsClosed &&
+                                  current.Http2.CanOpenStream;
+
+                    if (usable)
+                    {
+                        // Another request published a usable connection first; this one is redundant.
+                        return false;
+                    }
+
+                    // The current entry received GOAWAY (or closed): it can never carry a new stream again, so it is
+                    // dropped from selection to let a fresh connection replace it. It is NOT disposed here: it still
+                    // owns the streams the server accepted, which have to run to completion. It stays in `live` and
+                    // is disposed when its own Closed event fires (or with the origin).
+                    multiplexed = null;
                 }
 
                 multiplexed = entry;
@@ -547,21 +562,28 @@ namespace MVNet.Protocols
             }
         }
 
+        /// <summary>
+        /// Called once when the HTTP/2 state of <paramref name="entry"/> has closed (no stream is left). The entry is
+        /// removed from selection when it is still the current one, and its connection, which held the socket and the
+        /// multiplexed state, is disposed exactly once.
+        /// </summary>
         public void RemoveMultiplexed(MultiplexedEntry entry)
         {
-            bool removed;
+            bool dispose;
 
             lock (sync)
             {
-                removed = multiplexed is { } current && ReferenceEquals(current.Http2, entry.Http2);
-                if (removed)
+                if (multiplexed is { } current && ReferenceEquals(current.Http2, entry.Http2))
                 {
                     multiplexed = null;
-                    live.Remove(entry.Connection);
                 }
+
+                // The entry may already have been superseded by a newer connection: it is no longer selectable,
+                // but it still owns its socket, so this is the only place that releases those resources.
+                dispose = live.Remove(entry.Connection);
             }
 
-            if (removed)
+            if (dispose)
             {
                 entry.Connection.Dispose();
             }

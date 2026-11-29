@@ -296,15 +296,33 @@ namespace MVNet
 
             HttpResponse response;
 
-            // The lease is the only owner of the connection for the duration of this request. Concurrent requests
-            // lease other connections (HTTP/1.1) or other streams (HTTP/2), so disposing the lease can never
-            // affect them.
-            using (var lease = await ConnectionPool.AcquireAsync(request, VersionPolicy, operationToken)
-                       .ConfigureAwait(false))
+            // A draining HTTP/2 connection (GOAWAY) is never selected again by the pool, so repeating the request
+            // opens (or joins) a fresh connection. Only failures that are safe to repeat are retried.
+            for (int attempt = 0; ; attempt++)
             {
-                response = await lease.Handler
-                    .SendAsync(request, lease.Connection, sendOptions, operationToken)
-                    .ConfigureAwait(false);
+                try
+                {
+                    // The lease is the only owner of the connection for the duration of this request. Concurrent
+                    // requests lease other connections (HTTP/1.1) or other streams (HTTP/2), so disposing the lease
+                    // can never affect them.
+                    using var lease = await ConnectionPool.AcquireAsync(request, VersionPolicy, operationToken)
+                        .ConfigureAwait(false);
+
+                    response = await lease.Handler
+                        .SendAsync(request, lease.Connection, sendOptions, operationToken)
+                        .ConfigureAwait(false);
+
+                    break;
+                }
+                catch (Exception ex) when (attempt < MaxAutomaticRetries &&
+                                           !operationToken.IsCancellationRequested &&
+                                           IsSafeToRetry(request, ex))
+                {
+                    // Exponential backoff with jitter: when a server answers ENHANCE_YOUR_CALM, retrying at once
+                    // from every request at the same time only provokes the next GOAWAY.
+                    int delay = RetryBaseDelayMs * (1 << attempt) + Random.Shared.Next(0, RetryBaseDelayMs);
+                    await Task.Delay(delay, operationToken).ConfigureAwait(false);
+                }
             }
 
             try
@@ -363,6 +381,35 @@ namespace MVNet
 
             return response;
         }
+
+        /// <summary>
+        /// How many times a request is sent again automatically when it failed in a way that is safe to repeat
+        /// (see <see cref="IsSafeToRetry"/>). Set to 0 to disable. The default is 3.
+        /// </summary>
+        public int MaxAutomaticRetries { get; set; } = 3;
+
+        private const int RetryBaseDelayMs = 200;
+
+        /// <summary>
+        /// A request may be repeated when the server provably never processed it (RFC 9113, 6.8 and 8.7: a stream
+        /// above the last stream id of a GOAWAY, or REFUSED_STREAM), or when the connection broke while the request
+        /// was in flight and the method is idempotent (RFC 9110, 9.2.2).
+        /// </summary>
+        private static bool IsSafeToRetry(HttpRequest request, Exception ex)
+        {
+            if (ex is Http2Exception { IsRetryable: true })
+            {
+                return true;
+            }
+
+            bool connectionBroke = ex is IOException || ex is Http2Exception { IsConnectionError: true };
+
+            return connectionBroke && IsIdempotent(request.Method);
+        }
+
+        private static bool IsIdempotent(HttpMethod method)
+            => method == HttpMethod.Get || method == HttpMethod.Head || method == HttpMethod.Options ||
+               method == HttpMethod.Put || method == HttpMethod.Delete || method == HttpMethod.Trace;
 
         /// <summary>
         /// Opens a connection for a request. The pool calls this when it needs a new connection for an origin.

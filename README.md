@@ -56,7 +56,7 @@ using FetchClient client = new FetchClient
 | Setting | Covers | Resets | Not covered |
 | --- | --- | --- | --- |
 | `ConnectTimeout` | Connecting to the proxy, the proxy handshake (CONNECT / SOCKS negotiation), the TCP connect, the TLS handshake, and waiting for the HTTP/2 `SETTINGS` frame. | — it is one period for the whole establishment. | Nothing after the connection exists. |
-| `ReadWriteTimeOut` | Every read and every write of the exchange (HTTP/1.1), and the wait for response frames of a stream (HTTP/2). | After every successful read or write, so a body that keeps arriving never times out. | The total duration of the response. |
+| `ReadWriteTimeOut` | Every read and every write of the exchange (HTTP/1.1), and both directions of an HTTP/2 stream: sending the request body (including the wait for flow-control credit) and waiting for response frames. | After every successful read or write (on HTTP/2: after every batch of DATA frames sent or bytes received), so a body that keeps flowing never times out. | The total duration of the exchange. |
 | `RequestTimeout` | The complete request: connection, handshakes, response body and redirects. | Never. | Nothing; this is the hard upper bound. |
 
 - `Timeout.InfiniteTimeSpan`, `TimeSpan.Zero` and negative values disable the corresponding timeout. Disabling all
@@ -64,7 +64,11 @@ using FetchClient client = new FetchClient
 - A timeout is reported as `TimeoutException`; cancelling the `CancellationToken` passed to `SendAsync` is reported as
   `OperationCanceledException` with that token, so the two can never be confused.
 - A connection that timed out is never reused: an HTTP/1.1 connection is closed instead of being returned to the pool,
-  and an HTTP/2 connection stops receiving new streams (the streams it already carries keep running).
+  a connection whose transport read or write was cut in the middle is closed, and an HTTP/2 connection that stopped
+  receiving stops getting new streams (the streams it already carries keep running). An HTTP/2 upload that timed out
+  only resets its own stream, so the connection stays usable for the other requests.
+- A peer that drops an HTTP/2 stream (RST_STREAM, a GOAWAY that refuses it, a stream-level protocol error) ends every
+  operation that waits on it at once, including an upload that is blocked on flow control.
 - `ReadWriteTimeOut` is **not** a deadline. A server that delivers a body slowly, staying below the inactivity
   timeout between chunks, is allowed to take as long as it needs; use `RequestTimeout` for a hard limit.
 

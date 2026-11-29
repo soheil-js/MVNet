@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using MVNet.Helpers;
 using MVNet.Transport;
@@ -26,8 +27,9 @@ namespace MVNet.Protocols.Http2
 
         /// <summary>
         /// The inactivity timeout of the stream (see <see cref="FetchClient.ReadWriteTimeOut"/>), or
-        /// <see cref="Timeout.InfiniteTimeSpan"/>. It bounds how long the request waits without any progress from the
-        /// server, not how long the complete response may take.
+        /// <see cref="Timeout.InfiniteTimeSpan"/>. It bounds how long the request waits without any progress in either
+        /// direction - uploading the request body (including waiting for flow control credit) or waiting for response
+        /// frames - not how long the complete exchange may take.
         /// </summary>
         public TimeSpan InactivityTimeout { get; init; } = Timeout.InfiniteTimeSpan;
     }
@@ -226,7 +228,8 @@ namespace MVNet.Protocols.Http2
 
             try
             {
-                await SendRequestBodyAsync(stream, body, cancellationToken).ConfigureAwait(false);
+                await SendRequestBodyAsync(stream, body, request.InactivityTimeout, cancellationToken)
+                    .ConfigureAwait(false);
                 return await AwaitResponseAsync(stream, request.InactivityTimeout, cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -306,7 +309,7 @@ namespace MVNet.Protocols.Http2
                         request.RawSink!(raw);
                     }
 
-                    await FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await FlushAsync(request.InactivityTimeout, cancellationToken).ConfigureAwait(false);
                     return stream;
                 }
                 catch
@@ -317,12 +320,26 @@ namespace MVNet.Protocols.Http2
             }
         }
 
-        private async Task SendRequestBodyAsync(Http2Stream stream, byte[]? body, CancellationToken cancellationToken)
+        /// <summary>
+        /// Sends the request body of <paramref name="stream"/> and waits for the peer to give back flow control
+        /// credit when the windows are exhausted.
+        /// <para>
+        /// <paramref name="inactivityTimeout"/> also covers the upload: every batch of DATA frames that is turned into
+        /// frames is progress and starts a new inactivity period, so an upload that keeps flowing (however slowly)
+        /// completes, while a peer that never widens the window or never accepts the bytes fails the request with
+        /// <see cref="TimeoutException"/>. A stream that is dropped meanwhile ends the upload through the stream
+        /// signals instead of waiting for the timeout.
+        /// </para>
+        /// </summary>
+        private async Task SendRequestBodyAsync(Http2Stream stream, byte[]? body, TimeSpan inactivityTimeout,
+            CancellationToken cancellationToken)
         {
             if (body == null)
             {
                 return;
             }
+
+            long lastProgress = Stopwatch.GetTimestamp();
 
             while (true)
             {
@@ -331,12 +348,15 @@ namespace MVNet.Protocols.Http2
 
                 lock (sync)
                 {
-                    ThrowIfClosed();
-
                     if (stream.Completed)
                     {
-                        return; // the stream was reset while we were sending
+                        // Completed or dropped while the body was being sent: it can never accept more DATA. The
+                        // outcome of the stream (response, reset, connection failure) is reported by the response
+                        // wait, so this upload is simply over.
+                        return;
                     }
+
+                    ThrowIfClosed();
 
                     int before = stream.DataOffset;
                     AppendDataFrames(stream, body);
@@ -346,7 +366,11 @@ namespace MVNet.Protocols.Http2
 
                 if (appended)
                 {
-                    await FlushAsync(cancellationToken).ConfigureAwait(false);
+                    lastProgress = Stopwatch.GetTimestamp();
+
+                    // The write is bounded by the same inactivity timeout: a peer that stops reading the connection
+                    // must not block the upload forever either.
+                    await FlushAsync(inactivityTimeout, cancellationToken).ConfigureAwait(false);
                 }
 
                 if (finished)
@@ -354,8 +378,55 @@ namespace MVNet.Protocols.Http2
                     return;
                 }
 
-                // The flow control windows are exhausted: wait until the server gives some room back.
-                await sendWindowSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                // The flow control windows are exhausted: wait until the peer gives some room back.
+                if (!AsyncTimeouts.IsEnabled(inactivityTimeout))
+                {
+                    await WaitForSendWindowAsync(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                TimeSpan remaining = inactivityTimeout - Stopwatch.GetElapsedTime(lastProgress);
+
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException(
+                        $"The upload on the HTTP/2 stream made no progress within {inactivityTimeout}.");
+                }
+
+                await WaitForSendWindowAsync(remaining, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Waits for the next flow control credit, for <paramref name="wait"/> to elapse, or for the stream (or the
+        /// connection) to go away. Every terminal transition of a stream wakes this wait, so an upload never sleeps
+        /// through a reset, a GOAWAY rejection or a connection shutdown.
+        /// </summary>
+        private async Task WaitForSendWindowAsync(TimeSpan wait, CancellationToken cancellationToken)
+        {
+            using var waitSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
+
+            if (AsyncTimeouts.IsEnabled(wait))
+            {
+                waitSource.CancelAfter(wait);
+            }
+
+            try
+            {
+                await sendWindowSignal.WaitAsync(waitSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested &&
+                                                     !cancellationToken.IsCancellationRequested)
+            {
+                // The connection was closed while the upload was waiting: report the connection, not a cancellation
+                // nobody asked for.
+                ThrowIfClosed();
+                throw;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Only the inactivity period elapsed. The caller re-checks whether it made progress and throws the
+                // TimeoutException itself, which keeps the two failure modes distinguishable.
             }
         }
 
@@ -426,6 +497,17 @@ namespace MVNet.Protocols.Http2
         private void OnReadProgress() => Interlocked.Increment(ref activity);
 
         /// <summary>
+        /// Wakes everything that watches the stream table after a stream was completed, failed or reset: a request
+        /// waiting for a free stream slot, and an upload waiting for flow control credit of the stream that may just
+        /// have been dropped.
+        /// </summary>
+        private void SignalStreamTableChanged()
+        {
+            sendWindowSignal.SignalAll();
+            streamSlotSignal.SignalAll();
+        }
+
+        /// <summary>
         /// Cancels a stream and tells the server about it. Best effort: the connection may already be gone.
         /// </summary>
         private async Task ResetStreamAsync(Http2Stream stream)
@@ -444,6 +526,12 @@ namespace MVNet.Protocols.Http2
                     {
                         writer.AppendRstStream(stream.Id, Http2ErrorCode.Cancel);
                     }
+
+                    // A stream that is removed must always signal its completion, otherwise every operation that
+                    // waits for it (the response wait, an upload waiting for credit) would wait forever.
+                    stream.Completion.TrySetException(new Http2Exception(Http2ErrorCode.Cancel,
+                        "The stream was cancelled by the client.",
+                        isConnectionError: false, streamId: stream.Id));
                 }
 
                 // A draining connection closes as soon as its last stream is done. A connection that stopped making
@@ -452,7 +540,7 @@ namespace MVNet.Protocols.Http2
                 drained = IsDrainCompletedCore() || (unresponsive && streams.Count == 0);
             }
 
-            streamSlotSignal.Signal();
+            SignalStreamTableChanged();
 
             if (drained)
             {
@@ -480,7 +568,18 @@ namespace MVNet.Protocols.Http2
 
         #region Writing
 
-        private async ValueTask FlushAsync(CancellationToken cancellationToken)
+        private ValueTask FlushAsync(CancellationToken cancellationToken)
+            => FlushAsync(Timeout.InfiniteTimeSpan, cancellationToken);
+
+        /// <summary>
+        /// Writes the pending frames to the transport.
+        /// <para>
+        /// <paramref name="inactivityTimeout"/> bounds the write and the flush, so a peer that stopped reading the
+        /// connection cannot block the writer (and with it every upload) forever. A timeout leaves the frame stream in
+        /// an unknown state, so the connection is closed instead of being reused.
+        /// </para>
+        /// </summary>
+        private async ValueTask FlushAsync(TimeSpan inactivityTimeout, CancellationToken cancellationToken)
         {
             bool hasPending;
 
@@ -516,8 +615,8 @@ namespace MVNet.Protocols.Http2
 
                 try
                 {
-                    await lease.WriteAsync(pending, linked.Token).ConfigureAwait(false);
-                    await lease.FlushAsync(linked.Token).ConfigureAwait(false);
+                    await lease.WriteAsync(pending, inactivityTimeout, linked.Token).ConfigureAwait(false);
+                    await lease.FlushAsync(inactivityTimeout, linked.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -800,7 +899,7 @@ namespace MVNet.Protocols.Http2
 
             if (found)
             {
-                streamSlotSignal.Signal();
+                SignalStreamTableChanged();
 
                 try
                 {
@@ -1126,7 +1225,7 @@ namespace MVNet.Protocols.Http2
 
             if (completed)
             {
-                streamSlotSignal.Signal();
+                SignalStreamTableChanged();
             }
 
             return windowUpdate;
@@ -1256,7 +1355,7 @@ namespace MVNet.Protocols.Http2
 
             if (completed)
             {
-                streamSlotSignal.Signal();
+                SignalStreamTableChanged();
             }
 
             return reset;
@@ -1292,7 +1391,7 @@ namespace MVNet.Protocols.Http2
                 }
             }
 
-            streamSlotSignal.Signal();
+            SignalStreamTableChanged();
         }
 
         private bool HandleGoAway(Http2Frame frame)
@@ -1343,7 +1442,7 @@ namespace MVNet.Protocols.Http2
                 keepReading = streams.Count > 0;
             }
 
-            streamSlotSignal.SignalAll();
+            SignalStreamTableChanged();
             return keepReading;
         }
 

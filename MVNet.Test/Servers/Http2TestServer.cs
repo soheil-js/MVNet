@@ -64,6 +64,7 @@ namespace MVNet.Test
         private int failNextConnection;
         private int resetNextStream;
         private int fault;
+        private long receivedBodyBytes;
 
         public Http2TestServer()
         {
@@ -88,6 +89,30 @@ namespace MVNet.Test
         public int MaxConcurrentStreams => Volatile.Read(ref maxConcurrentStreams);
 
         public int CompletedRequests => Volatile.Read(ref completedRequests);
+
+        /// <summary>
+        /// The request body bytes the server received, which lets a test wait until an upload really reached the
+        /// server instead of sleeping for a guessed amount of time.
+        /// </summary>
+        public long ReceivedBodyBytes => Interlocked.Read(ref receivedBodyBytes);
+
+        /// <summary>
+        /// The SETTINGS_MAX_CONCURRENT_STREAMS value announced by the server, or null for the protocol default.
+        /// </summary>
+        public int? AnnouncedMaxConcurrentStreams { get; set; }
+
+        /// <summary>
+        /// When set, the server resets a stream as soon as it received this many bytes of request body on it (once per
+        /// stream) instead of widening the flow control window. This is the peer that gives up on a request while the
+        /// client is still uploading.
+        /// </summary>
+        public long? ResetAfterReceiveBytes { get; set; }
+
+        /// <summary>
+        /// When set, the server answers a request only after it received END_STREAM, so a request body that the client
+        /// cannot finish produces no response at all.
+        /// </summary>
+        public bool RespondAfterEndStream { get; set; }
 
         public TimeSpan Delay { get; set; }
 
@@ -335,6 +360,9 @@ namespace MVNet.Test
             private int goAwayLastStreamId;
             private bool goAwaySent;
             private bool goAwayPending;
+            private readonly HashSet<int> pendingResponses = new();
+            private readonly HashSet<int> resetStreams = new();
+            private readonly Dictionary<int, long> receivedBytes = new();
 
             public Connection(Stream stream, Http2TestServer server, CancellationToken cancellationToken)
             {
@@ -361,7 +389,7 @@ namespace MVNet.Test
                     return;
                 }
 
-                await SendFrameAsync(4, 0, 0, Array.Empty<byte>()); // server SETTINGS
+                await SendFrameAsync(4, 0, 0, BuildSettings()); // server SETTINGS
 
                 var header = new byte[9];
 
@@ -407,6 +435,7 @@ namespace MVNet.Test
                             }
 
                             bool endHeaders = (flags & 0x4) != 0;
+                            bool endStream = (flags & 0x1) != 0;
 
                             while (!endHeaders)
                             {
@@ -452,19 +481,55 @@ namespace MVNet.Test
                                 break;
                             }
 
+                            if (server.RespondAfterEndStream && !endStream)
+                            {
+                                // Answer once the request body is complete, so a body the client cannot send
+                                // produces no response at all.
+                                pendingResponses.Add(streamId);
+                                break;
+                            }
+
                             _ = RespondAsync(streamId);
                             break;
                         }
 
                         case 0: // DATA
-                            if (length > 0 && server.FlowControlUpdates)
+                        {
+                            if (length == 0)
+                            {
+                                break;
+                            }
+
+                            Interlocked.Add(ref server.receivedBodyBytes, length);
+
+                            receivedBytes.TryGetValue(streamId, out long previous);
+                            long total = previous + length;
+                            receivedBytes[streamId] = total;
+
+                            if (server.ResetAfterReceiveBytes is long limit && total >= limit && resetStreams.Add(streamId))
+                            {
+                                // The client is stalled on flow control at this point (it cannot have more than the
+                                // window outstanding) and the server gives up on the request.
+                                await SendFrameAsync(3, 0, streamId, UInt32(server.ResetStreamErrorCode));
+                                pendingResponses.Remove(streamId);
+                                break;
+                            }
+
+                            if (server.FlowControlUpdates)
                             {
                                 // Give the flow control window back, otherwise a client with a request body
                                 // would block forever once the initial window is exhausted.
                                 await SendFrameAsync(8, 0, 0, Increment(length));
                                 await SendFrameAsync(8, 0, streamId, Increment(length));
                             }
+
+                            if ((flags & 0x1) != 0 && pendingResponses.Remove(streamId))
+                            {
+                                _ = RespondAsync(streamId);
+                            }
+
                             break;
+                        }
 
                         case 7: // GOAWAY
                             return;
@@ -473,6 +538,20 @@ namespace MVNet.Test
                             break;
                     }
                 }
+            }
+
+            private byte[] BuildSettings()
+            {
+                if (server.AnnouncedMaxConcurrentStreams is not int maxConcurrentStreams)
+                {
+                    return Array.Empty<byte>();
+                }
+
+                var payload = new byte[6];
+                BinaryPrimitives.WriteUInt16BigEndian(payload, 3); // SETTINGS_MAX_CONCURRENT_STREAMS
+                BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(2), (uint)maxConcurrentStreams);
+
+                return payload;
             }
 
             private async Task ApplyFaultAsync(Http2ServerFault fault, int streamId)

@@ -233,6 +233,78 @@ namespace MVNet.Test
         }
 
         [Fact]
+        public async Task Http2StalledUpload_TimeOutAndTheConnectionStaysUsable()
+        {
+            // The server answers only a complete request body and never widens the flow control window, so the client
+            // sends its 65535 initial bytes and then has no credit left: the upload stalls, not the response.
+            await using var server = new Http2TestServer
+            {
+                FlowControlUpdates = false,
+                RespondAfterEndStream = true
+            };
+
+            using var client = new FetchClient { ReadWriteTimeOut = Inactivity };
+            using var content = new ByteArrayContent(new byte[4 * 1024 * 1024]);
+
+            var stopwatch = Stopwatch.StartNew();
+            var request = client.GetAsync(server.Url("/"), HttpVersion.Version20, content: content);
+
+            // The bound turns a hang into a failure instead of blocking the suite, and it is checked before the
+            // exception type (a System.TimeoutException from the bound itself would otherwise look like a success).
+            var completed = await Task.WhenAny(request, Task.Delay(UpperBound));
+
+            stopwatch.Stop();
+
+            TestAssert.True(ReferenceEquals(completed, request),
+                $"a stalled HTTP/2 upload was not bounded by the inactivity timeout (still pending after {stopwatch.Elapsed})");
+
+            await TestAssert.ThrowsAnyAsync<TimeoutException>(() => request);
+
+            TestAssert.True(stopwatch.Elapsed >= Inactivity,
+                "the upload was failed before a whole inactivity period elapsed without progress " +
+                $"(took {stopwatch.Elapsed})");
+
+            // The upload timed out, the stream was reset, but the connection itself is still valid (no frame was cut
+            // in the middle), so the pool has to keep it.
+            var (status, _) = await client.GetAsync(server.Url("/"), HttpVersion.Version20);
+
+            TestAssert.Equal(200, status, "status code of the request that follows the stalled upload");
+            TestAssert.Equal(1, server.AcceptedConnections, "the connection was replaced after a stalled upload");
+        }
+
+        [Fact]
+        public async Task Http2CallerCancellationDuringABlockedUpload_IsNotReportedAsATimeout()
+        {
+            await using var server = new Http2TestServer
+            {
+                FlowControlUpdates = false,
+                RespondAfterEndStream = true
+            };
+
+            // Only the caller's token can end this upload: the inactivity timeout is 30 s.
+            using var client = new FetchClient { ReadWriteTimeOut = TimeSpan.FromSeconds(30) };
+            using var content = new ByteArrayContent(new byte[4 * 1024 * 1024]);
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+
+            var stopwatch = Stopwatch.StartNew();
+
+            // TimeoutException does not derive from OperationCanceledException, so catching the latter proves that the
+            // caller's token ended the blocked upload.
+            await TestAssert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await client.GetAsync(server.Url("/"), HttpVersion.Version20, cancellation.Token, content: content));
+
+            stopwatch.Stop();
+
+            TestAssert.True(stopwatch.Elapsed < UpperBound,
+                $"a blocked upload ignored the caller's cancellation (took {stopwatch.Elapsed})");
+
+            var (status, _) = await client.GetAsync(server.Url("/"), HttpVersion.Version20);
+
+            TestAssert.Equal(200, status, "status code of the request that follows the cancelled upload");
+            TestAssert.Equal(1, server.AcceptedConnections, "the connection was replaced after a cancelled upload");
+        }
+
+        [Fact]
         public async Task RequestTimeout_DoesNotReplaceTheCallersCancellation()
         {
             await using var server = new Http1TestServer { StallBeforeResponse = true };

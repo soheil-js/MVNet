@@ -1,6 +1,7 @@
 using System.Net;
 using MVNet.Protocols.Http2;
 using Xunit;
+using Xunit.Sdk;
 
 namespace MVNet.Test
 {
@@ -382,6 +383,147 @@ namespace MVNet.Test
             // Shutdown has to release the connection itself (socket and read lease), not only stop using it.
             await WaitUntilAsync(() => server.ActiveConnections == 0, TimeSpan.FromSeconds(10),
                 "the HTTP/2 connection was not disposed after the client shut down");
+        }
+
+        [Fact]
+        public async Task RstStreamWhileTheUploadWaitsForFlowControl_EndsTheUpload()
+        {
+            // The server never widens the window and resets the stream once the client exhausted it, which is exactly
+            // the moment the client is waiting for credit.
+            await using var server = new Http2TestServer
+            {
+                FlowControlUpdates = false,
+                ResetAfterReceiveBytes = 65535,
+                RespondAfterEndStream = true
+            };
+
+            // A 30 s inactivity timeout: a wait that is not woken by the reset would show up as the 5 s bound below.
+            using var client = new FetchClient { ReadWriteTimeOut = TimeSpan.FromSeconds(30) };
+            using var content = new ByteArrayContent(new byte[4 * 1024 * 1024]);
+
+            var upload = client.GetAsync(server.Url("/"), HttpVersion.Version20, content: content);
+
+            await WaitUntilAsync(() => server.ReceivedBodyBytes >= 65535, TimeSpan.FromSeconds(10),
+                "the upload never exhausted the flow control window");
+
+            var error = await ExpectAsync<Http2Exception>(upload, TimeSpan.FromSeconds(5),
+                "the peer reset did not end the blocked upload");
+
+            TestAssert.True(!error.IsConnectionError,
+                "a RST_STREAM is a stream level error and must not fail the connection");
+
+            // No waiter is left behind and the connection keeps serving other streams.
+            var (status, _) = await client.GetAsync(server.Url("/"), HttpVersion.Version20);
+
+            TestAssert.Equal(200, status, "status code of the request that follows the reset");
+            TestAssert.Equal(1, server.AcceptedConnections, "the connection was replaced after a stream reset");
+        }
+
+        [Fact]
+        public async Task RstStreamWhileAwaitingHeaders_EndsTheRequest()
+        {
+            await using var server = new Http2TestServer { ResetNextStream = true };
+
+            // Only the reset can end this request within the bound: the inactivity timeout is 30 s.
+            using var client = new FetchClient { ReadWriteTimeOut = TimeSpan.FromSeconds(30) };
+
+            var error = await ExpectAsync<Http2Exception>(
+                client.GetAsync(server.Url("/"), HttpVersion.Version20), TimeSpan.FromSeconds(5),
+                "the peer reset did not end the request that waited for its response headers");
+
+            TestAssert.True(!error.IsConnectionError,
+                "a RST_STREAM is a stream level error and must not fail the connection");
+
+            var (status, _) = await client.GetAsync(server.Url("/"), HttpVersion.Version20);
+
+            TestAssert.Equal(200, status, "status code of the request that follows the reset");
+            TestAssert.Equal(1, server.AcceptedConnections, "the connection was replaced after a stream reset");
+        }
+
+        [Fact]
+        public async Task DroppedStreamWhileAnotherRequestWaitsForAStreamSlot_DoesNotBlockIt()
+        {
+            // A single stream slot: the second request has to wait for the first one to go away, and the first one is
+            // dropped by the peer in the middle of its upload.
+            await using var server = new Http2TestServer
+            {
+                AnnouncedMaxConcurrentStreams = 1,
+                FlowControlUpdates = false,
+                ResetAfterReceiveBytes = 65535,
+                RespondAfterEndStream = true
+            };
+
+            using var client = new FetchClient { ReadWriteTimeOut = TimeSpan.FromSeconds(30) };
+            using var content = new ByteArrayContent(new byte[4 * 1024 * 1024]);
+
+            var dropped = client.GetAsync(server.Url("/"), HttpVersion.Version20, content: content);
+
+            await WaitUntilAsync(() => server.ReceivedBodyBytes > 0, TimeSpan.FromSeconds(10),
+                "the first request never reached the server");
+
+            // This request can only run once the dropped stream released its slot.
+            var queued = client.GetAsync(server.Url("/"), HttpVersion.Version20);
+
+            await ExpectAsync<Http2Exception>(dropped, TimeSpan.FromSeconds(5),
+                "the dropped stream never completed its request");
+
+            var (status, _) = await queued.WaitAsync(TimeSpan.FromSeconds(5));
+
+            TestAssert.Equal(200, status, "the queued request never got a stream slot after the dropped stream");
+            TestAssert.Equal(1, server.AcceptedConnections, "the queued request did not reuse the connection");
+        }
+
+        [Fact]
+        public async Task ConnectionShutdownWhileTheUploadWaitsForFlowControl_EndsTheUpload()
+        {
+            await using var server = new Http2TestServer
+            {
+                FlowControlUpdates = false,
+                RespondAfterEndStream = true
+            };
+
+            var client = new FetchClient { ReadWriteTimeOut = TimeSpan.FromSeconds(30) };
+            using var content = new ByteArrayContent(new byte[4 * 1024 * 1024]);
+
+            var upload = client.GetAsync(server.Url("/"), HttpVersion.Version20, content: content);
+
+            await WaitUntilAsync(() => server.ReceivedBodyBytes >= 65535, TimeSpan.FromSeconds(10),
+                "the upload never exhausted the flow control window");
+
+            client.Dispose();
+
+            var error = await ExpectAsync<Exception>(upload, TimeSpan.FromSeconds(5),
+                "closing the client did not end the blocked upload");
+
+            TestAssert.True(error is IOException,
+                $"a closed connection has to fail the upload with an IOException (got {error.GetType().Name})");
+
+            // A connection that is gone must not stay open on the server side either.
+            await WaitUntilAsync(() => server.ActiveConnections == 0, TimeSpan.FromSeconds(10),
+                "the connection was not closed after the client was disposed");
+        }
+
+        /// <summary>
+        /// Awaits <paramref name="task"/> and returns the exception of type <typeparamref name="T"/> it threw. A wait
+        /// that does not finish within <paramref name="bound"/> is reported as a failure, which is what turns a hang
+        /// into a test result instead of a blocked suite.
+        /// </summary>
+        private static async Task<T> ExpectAsync<T>(Task task, TimeSpan bound, string message) where T : Exception
+        {
+            try
+            {
+                await task.WaitAsync(bound);
+            }
+            catch (T ex)
+            {
+                return ex;
+            }
+            catch (Exception ex)
+            {
+                throw new XunitException($"{message}: expected {typeof(T).Name} but got {ex.GetType().Name}: {ex.Message}");
+            }
+
+            throw new XunitException($"{message}: no exception was thrown");
         }
 
         private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout, string message)

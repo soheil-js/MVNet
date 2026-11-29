@@ -347,9 +347,11 @@ namespace MVNet.Test
 
         private static async Task Http2CancelWhileWriting()
         {
-            // The window is never widened: the client can send 65535 bytes and then has to wait, so the write is
-            // still pending when the token is cancelled.
-            await using var server = new Http2TestServer { FlowControlUpdates = false };
+            // The window is never widened and the server answers only a complete body: the client can send 65535 bytes
+            // and then has to wait, so the write is still pending when the token is cancelled. (A server that answers
+            // before the body is sent ends the upload instead, which is the other case covered by
+            // Http2FaultTests.RstStreamWhileTheUploadWaitsForFlowControl.)
+            await using var server = new Http2TestServer { FlowControlUpdates = false, RespondAfterEndStream = true };
             using var client = new FetchClient();
             using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
             using var content = new ByteArrayContent(new byte[4 * 1024 * 1024]);

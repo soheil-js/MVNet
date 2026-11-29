@@ -185,8 +185,16 @@ namespace MVNet
         /// alone and no new stream is put on that connection.
         /// </para>
         /// <para>
-        /// A timeout is reported as <see cref="TimeoutException"/> and the connection is never reused afterwards;
-        /// cancelling the caller's <see cref="CancellationToken"/> is reported as
+        /// It covers the upload of a request body as well. On HTTP/1.1 the body is written like any other data. On
+        /// HTTP/2 every batch of DATA frames that is turned into frames counts as progress and starts a new period,
+        /// so a body that keeps flowing never times out, while a peer that never widens the flow control window (or
+        /// stops accepting bytes) fails the request with a <see cref="TimeoutException"/>; only that stream is reset,
+        /// so the connection keeps serving the streams it already carries.
+        /// </para>
+        /// <para>
+        /// A timeout is reported as <see cref="TimeoutException"/>. A connection whose transport read or write was cut
+        /// in the middle is never reused, and an HTTP/2 connection that sent nothing for a whole period stops
+        /// receiving new streams; cancelling the caller's <see cref="CancellationToken"/> is reported as
         /// <see cref="OperationCanceledException"/> instead, so the two cases stay distinguishable.
         /// </para>
         /// </summary>

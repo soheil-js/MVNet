@@ -54,7 +54,7 @@ namespace MVNet.Protocols.Http2
                 Body = body,
                 ReadBody = options.ReadResponseContent,
                 RawSink = options.RawRequests == null ? null : options.RawRequests.Add,
-                ReadTimeout = options.ReadWriteTimeout
+                InactivityTimeout = options.ReadWriteTimeout
             };
 
             var h2Connection = connection.MultiplexedConnection;

@@ -1,3 +1,4 @@
+using MVNet.Helpers;
 using MVNet.Protocols;
 using MVNet.Protocols.Http1;
 using MVNet.Protocols.Http2;
@@ -152,9 +153,61 @@ namespace MVNet
         /// </summary>
         public RemoteCertificateValidationCallback? ServerCertificateCustomValidationCallback { get; set; }
 
+        /// <summary>
+        /// How long the establishment of a connection may take, or <see cref="Timeout.InfiniteTimeSpan"/> to disable
+        /// the limit.
+        /// <para>
+        /// It covers the whole establishment and not only the TCP connect: connecting to the proxy, the proxy
+        /// handshake (CONNECT or SOCKS negotiation), the TCP connect when no proxy is used, and the TLS handshake all
+        /// run inside the same period. When it elapses, the attempt fails with a <see cref="TimeoutException"/> and the
+        /// socket is closed; a <see cref="OperationCanceledException"/> is only reported when the caller's
+        /// <see cref="CancellationToken"/> was cancelled.
+        /// </para>
+        /// <para>
+        /// It says nothing about how long a request may run: that is <see cref="ReadWriteTimeOut"/> (inactivity) and
+        /// <see cref="RequestTimeout"/> (optional deadline).
+        /// </para>
+        /// </summary>
         public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
+        /// <summary>
+        /// The inactivity timeout of a request: the maximum time a single read or write may wait for the peer to make
+        /// progress, or <see cref="Timeout.InfiniteTimeSpan"/> (also <see cref="TimeSpan.Zero"/> or a negative value)
+        /// to disable it.
+        /// <para>
+        /// It is <b>not</b> a deadline for the response. Every successful read (or write) ends its own wait and starts
+        /// a new one, so a server that keeps sending is allowed to take as long as it needs, even when the complete
+        /// response takes much longer than this value; only a server that stops sending (a stalled response, a stalled
+        /// TLS handshake is <see cref="ConnectTimeout"/>, a stalled proxy handshake is <see cref="ConnectTimeout"/>) is
+        /// timed out. HTTP/1.1 applies it to every read and write of the exchange. HTTP/2 applies it to the byte
+        /// stream of the connection: a request on a connection that received nothing for this period fails with a
+        /// <see cref="TimeoutException"/> and its stream is reset, while the other streams of the connection are left
+        /// alone and no new stream is put on that connection.
+        /// </para>
+        /// <para>
+        /// A timeout is reported as <see cref="TimeoutException"/> and the connection is never reused afterwards;
+        /// cancelling the caller's <see cref="CancellationToken"/> is reported as
+        /// <see cref="OperationCanceledException"/> instead, so the two cases stay distinguishable.
+        /// </para>
+        /// </summary>
         public TimeSpan ReadWriteTimeOut { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// An optional deadline for a complete request, including opening the connection, the proxy and TLS
+        /// handshakes, the response body and any redirects that follow it, or <see cref="Timeout.InfiniteTimeSpan"/>
+        /// (the default) to disable it.
+        /// <para>
+        /// Unlike <see cref="ReadWriteTimeOut"/> this is a total limit: a response that is delivered slowly enough to
+        /// stay under the inactivity timeout still fails once this deadline elapses, with a
+        /// <see cref="TimeoutException"/>. Use it for a hard upper bound on a request, and leave it disabled when the
+        /// server is allowed to take as long as it keeps sending.
+        /// </para>
+        /// <para>
+        /// Cancelling the caller's <see cref="CancellationToken"/> keeps taking precedence: it is reported as
+        /// <see cref="OperationCanceledException"/> and never converted into a timeout.
+        /// </para>
+        /// </summary>
+        public TimeSpan RequestTimeout { get; set; } = Timeout.InfiniteTimeSpan;
 
         #endregion
 
@@ -179,11 +232,42 @@ namespace MVNet
         /// </summary>
         /// <param name="request">The request to send</param>
         /// <param name="cancellationToken">A cancellation token to cancel the operation</param>
-        public Task<HttpResponse> SendAsync(HttpRequest request, CancellationToken cancellationToken = default)
-            => SendAsync(request, 0, cancellationToken);
+        /// <exception cref="TimeoutException">
+        /// The connection was not established within <see cref="ConnectTimeout"/>, the peer made no progress within
+        /// <see cref="ReadWriteTimeOut"/>, or <see cref="RequestTimeout"/> elapsed. A cancelled
+        /// <paramref name="cancellationToken"/> is reported as <see cref="OperationCanceledException"/> instead.
+        /// </exception>
+        public async Task<HttpResponse> SendAsync(HttpRequest request, CancellationToken cancellationToken = default)
+        {
+            if (request == null)
+            {
+                throw new ArgumentNullException(nameof(request));
+            }
+
+            if (!AsyncTimeouts.IsEnabled(RequestTimeout))
+            {
+                return await SendAsync(request, 0, cancellationToken, cancellationToken).ConfigureAwait(false);
+            }
+
+            // The deadline covers the whole request (redirects included). The caller's token is kept separate so
+            // that its cancellation is never reported as a timeout.
+            using var deadline = new CancellationTokenSource(RequestTimeout);
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+
+            try
+            {
+                return await SendAsync(request, 0, operation.Token, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (deadline.IsCancellationRequested &&
+                                                        !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"The request did not complete within the request timeout of {RequestTimeout}.", ex);
+            }
+        }
 
         private async Task<HttpResponse> SendAsync(HttpRequest request, int redirects,
-            CancellationToken cancellationToken = default)
+            CancellationToken operationToken, CancellationToken cancellationToken)
         {
             if (redirects > MaxNumberOfRedirects)
             {
@@ -207,11 +291,11 @@ namespace MVNet
             // The lease is the only owner of the connection for the duration of this request. Concurrent requests
             // lease other connections (HTTP/1.1) or other streams (HTTP/2), so disposing the lease can never
             // affect them.
-            using (var lease = await ConnectionPool.AcquireAsync(request, VersionPolicy, cancellationToken)
+            using (var lease = await ConnectionPool.AcquireAsync(request, VersionPolicy, operationToken)
                        .ConfigureAwait(false))
             {
                 response = await lease.Handler
-                    .SendAsync(request, lease.Connection, sendOptions, cancellationToken)
+                    .SendAsync(request, lease.Connection, sendOptions, operationToken)
                     .ConfigureAwait(false);
             }
 
@@ -259,7 +343,8 @@ namespace MVNet
                     response.Dispose();
 
                     // Perform a new request
-                    return await SendAsync(request, redirects + 1, cancellationToken).ConfigureAwait(false);
+                    return await SendAsync(request, redirects + 1, operationToken, cancellationToken)
+                        .ConfigureAwait(false);
                 }
             }
             catch
@@ -274,8 +359,48 @@ namespace MVNet
         /// <summary>
         /// Opens a connection for a request. The pool calls this when it needs a new connection for an origin.
         /// The returned connection is owned by the pool from that moment on.
+        /// <para>
+        /// The complete establishment — the proxy connect and handshake, the TCP connect and the TLS handshake — runs
+        /// inside <see cref="ConnectTimeout"/>, so none of those phases can hang while the others are bounded.
+        /// </para>
         /// </summary>
         private async Task<HttpConnectionResult> CreateConnectionAsync(Uri uri, Version requestedVersion,
+            IReadOnlyList<IHttpProtocolHandler> candidates, CancellationToken cancellationToken)
+        {
+            CancellationTokenSource? timeout = null;
+            CancellationTokenSource? linked = null;
+
+            if (AsyncTimeouts.IsEnabled(ConnectTimeout))
+            {
+                timeout = new CancellationTokenSource(ConnectTimeout);
+                linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+            }
+
+            try
+            {
+                // One token for every phase of the establishment: the proxy handshake and the TLS handshake are as
+                // bounded as the TCP connect is.
+                var establishmentToken = linked?.Token ?? cancellationToken;
+
+                return await EstablishAsync(uri, requestedVersion, candidates, establishmentToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The connect timeout elapsed and no caller asked for a cancellation: report the phase that failed
+                // instead of an indistinguishable cancellation.
+                throw new TimeoutException(
+                    $"The connection to {uri.Authority} was not established within the connect timeout of {ConnectTimeout}.",
+                    ex);
+            }
+            finally
+            {
+                linked?.Dispose();
+                timeout?.Dispose();
+            }
+        }
+
+        private async Task<HttpConnectionResult> EstablishAsync(Uri uri, Version requestedVersion,
             IReadOnlyList<IHttpProtocolHandler> candidates, CancellationToken cancellationToken)
         {
             // Get the stream from the proxies TcpClient

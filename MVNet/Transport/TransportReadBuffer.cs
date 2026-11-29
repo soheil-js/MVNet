@@ -11,12 +11,25 @@ namespace MVNet.Transport
         private const int MaxSize = 1024 * 1024;
 
         private readonly TransportLease lease;
+        private readonly TimeSpan readTimeout;
         private byte[] buffer;
         private int start;
         private int end;
         private bool endOfStream;
 
-        public TransportReadBuffer(TransportLease lease, int initialSize = DefaultSize)
+        /// <summary>
+        /// Creates a buffer over <paramref name="lease"/>.
+        /// </summary>
+        /// <param name="lease">The read side of the connection.</param>
+        /// <param name="initialSize">The initial size of the buffer.</param>
+        /// <param name="readTimeout">
+        /// The inactivity timeout of every read (see
+        /// <see cref="TransportLease.ReadAsync(Memory{byte}, TimeSpan, CancellationToken)"/>), or
+        /// <see cref="Timeout.InfiniteTimeSpan"/> to wait for as long as the server takes. Because the wait is per
+        /// read, a body that keeps arriving never times out, no matter how long the whole body takes.
+        /// </param>
+        public TransportReadBuffer(TransportLease lease, int initialSize = DefaultSize,
+            TimeSpan readTimeout = default)
         {
             ArgumentNullException.ThrowIfNull(lease);
             if (!lease.CanRead)
@@ -25,6 +38,7 @@ namespace MVNet.Transport
             }
 
             this.lease = lease;
+            this.readTimeout = readTimeout;
             buffer = new byte[Math.Clamp(initialSize, 256, MaxSize)];
         }
 
@@ -74,7 +88,7 @@ namespace MVNet.Transport
 
             EnsureSpace();
 
-            int read = await lease.ReadAsync(buffer.AsMemory(end, buffer.Length - end), cancellationToken)
+            int read = await lease.ReadAsync(buffer.AsMemory(end, buffer.Length - end), readTimeout, cancellationToken)
                 .ConfigureAwait(false);
 
             if (read == 0)

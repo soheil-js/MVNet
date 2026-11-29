@@ -160,6 +160,12 @@ namespace MVNet.Test
         }
 
         /// <summary>
+        /// When set, the server reads every HEADERS frame and then never answers: the response stalls before its first
+        /// frame, which is what a server that accepted a request and went silent looks like on the wire.
+        /// </summary>
+        public bool StallResponses { get; set; }
+
+        /// <summary>
         /// When greater than zero, every frame is written in pieces of this many bytes with a flush in between.
         /// </summary>
         public int WriteChunkSize { get; set; }
@@ -519,6 +525,12 @@ namespace MVNet.Test
 
                 try
                 {
+                    if (server.StallResponses)
+                    {
+                        await StreamHelpers.StallAsync(cancellationToken);
+                        return;
+                    }
+
                     if (server.Delay > TimeSpan.Zero)
                     {
                         await Task.Delay(server.Delay, cancellationToken);

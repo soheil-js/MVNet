@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using MVNet.Helpers;
 using MVNet.Transport;
 
 namespace MVNet.Protocols.Http2
@@ -24,9 +25,11 @@ namespace MVNet.Protocols.Http2
         public Action<byte[]>? RawSink { get; init; }
 
         /// <summary>
-        /// How long to wait for the response, or <see cref="Timeout.InfiniteTimeSpan"/>.
+        /// The inactivity timeout of the stream (see <see cref="FetchClient.ReadWriteTimeOut"/>), or
+        /// <see cref="Timeout.InfiniteTimeSpan"/>. It bounds how long the request waits without any progress from the
+        /// server, not how long the complete response may take.
         /// </summary>
-        public TimeSpan ReadTimeout { get; init; } = Timeout.InfiniteTimeSpan;
+        public TimeSpan InactivityTimeout { get; init; } = Timeout.InfiniteTimeSpan;
     }
 
     internal sealed class Http2Response
@@ -117,8 +120,16 @@ namespace MVNet.Protocols.Http2
         // Flow control of what we receive: bytes consumed but not yet given back with a WINDOW_UPDATE
         private long connectionReceiveUnacked;
 
+        /// <summary>
+        /// Incremented for every byte a successful read returned. Requests use it to detect a connection that stopped
+        /// making progress, and because it counts bytes (not frames) a slowly delivered frame still counts as
+        /// progress.
+        /// </summary>
+        private long activity;
+
         private int nextStreamId = 1;
         private Http2ConnectionState state = Http2ConnectionState.Accepting;
+        private bool unresponsive;
         private int goAwayLastStreamId = int.MaxValue;
         private bool settingsReceived;
         private Exception? closeReason;
@@ -161,8 +172,22 @@ namespace MVNet.Protocols.Http2
 
         /// <summary>
         /// Whether a new stream may still be opened on this connection.
+        /// <para>
+        /// A connection whose request timed out with no progress from the server is not selectable any more, even
+        /// though the streams it already carries keep running: the pool opens a fresh connection for the next
+        /// request instead of putting it on a connection that is not answering.
+        /// </para>
         /// </summary>
-        public bool CanOpenStream => State == Http2ConnectionState.Accepting;
+        public bool CanOpenStream
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return state == Http2ConnectionState.Accepting && !unresponsive;
+                }
+            }
+        }
 
         /// <summary>
         /// Sends the connection preface and starts the connection-level frame reader.
@@ -194,7 +219,7 @@ namespace MVNet.Protocols.Http2
         {
             ArgumentNullException.ThrowIfNull(request);
 
-            await WaitForSettingsAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForSettingsAsync(request.InactivityTimeout, cancellationToken).ConfigureAwait(false);
 
             byte[]? body = request.Body is { Length: > 0 } ? request.Body : null;
             var stream = await RegisterStreamAsync(request, body, cancellationToken).ConfigureAwait(false);
@@ -202,7 +227,8 @@ namespace MVNet.Protocols.Http2
             try
             {
                 await SendRequestBodyAsync(stream, body, cancellationToken).ConfigureAwait(false);
-                return await AwaitResponseAsync(stream, request.ReadTimeout, cancellationToken).ConfigureAwait(false);
+                return await AwaitResponseAsync(stream, request.InactivityTimeout, cancellationToken)
+                    .ConfigureAwait(false);
             }
             catch
             {
@@ -225,13 +251,16 @@ namespace MVNet.Protocols.Http2
                 {
                     ThrowIfClosed();
 
-                    if (state != Http2ConnectionState.Accepting)
+                    if (state != Http2ConnectionState.Accepting || unresponsive)
                     {
-                        // GOAWAY arrived: the server will never process a new stream on this connection. Nothing was
-                        // written, so the request provably did not run and may be sent again elsewhere. No retry
-                        // policy is applied here: the caller decides.
+                        // GOAWAY arrived, or a request on this connection timed out because the server stopped
+                        // making progress: the connection must not carry a new stream. Nothing was written, so the
+                        // request provably did not run and may be sent again elsewhere. No retry policy is applied
+                        // here: the caller decides.
                         throw new Http2Exception(Http2ErrorCode.RefusedStream,
-                            "The connection is draining after GOAWAY and cannot carry new streams.",
+                            unresponsive
+                                ? "The connection is unresponsive after an inactivity timeout and cannot carry new streams."
+                                : "The connection is draining after GOAWAY and cannot carry new streams.",
                             isConnectionError: true, streamId: 0, isRetryable: true);
                     }
 
@@ -330,28 +359,71 @@ namespace MVNet.Protocols.Http2
             }
         }
 
-        private async Task<Http2Response> AwaitResponseAsync(Http2Stream stream, TimeSpan readTimeout,
+        /// <summary>
+        /// Waits for the response of <paramref name="stream"/>.
+        /// <para>
+        /// <paramref name="inactivityTimeout"/> is an inactivity timeout, not a deadline: the wait is broken into
+        /// periods, and every period that saw bytes arrive on the connection starts a new one. A response that is
+        /// delivered slowly (even over many inactivity periods) therefore completes normally, while a server that
+        /// stops sending fails the request with <see cref="TimeoutException"/> and leaves the connection's other
+        /// streams untouched. Cancelling <paramref name="cancellationToken"/> still surfaces as
+        /// <see cref="OperationCanceledException"/>.
+        /// </para>
+        /// </summary>
+        private async Task<Http2Response> AwaitResponseAsync(Http2Stream stream, TimeSpan inactivityTimeout,
             CancellationToken cancellationToken)
         {
             var completion = stream.Completion.Task;
 
-            if (readTimeout <= TimeSpan.Zero || readTimeout == Timeout.InfiniteTimeSpan)
+            if (!AsyncTimeouts.IsEnabled(inactivityTimeout))
             {
                 return await completion.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(readTimeout);
+            long observed = Volatile.Read(ref activity);
 
-            try
+            while (true)
             {
-                return await completion.WaitAsync(timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException($"The server did not send any HTTP/2 data within {readTimeout}.");
+                var period = Task.Delay(inactivityTimeout, cancellationToken);
+                var winner = await Task.WhenAny(completion, period).ConfigureAwait(false);
+
+                if (ReferenceEquals(winner, completion))
+                {
+                    return await completion.ConfigureAwait(false);
+                }
+
+                // The period elapsed (or the caller cancelled); awaiting it propagates the caller's cancellation
+                // untouched and returns normally when only time passed.
+                await period.ConfigureAwait(false);
+
+                long current = Volatile.Read(ref activity);
+
+                if (current == observed)
+                {
+                    // The server made no progress at all for a whole inactivity period: this connection is not
+                    // answering, so no new stream should be put on it, but the streams already running are kept.
+                    MarkUnresponsive();
+
+                    throw new TimeoutException(
+                        $"The server made no progress on the HTTP/2 stream within {inactivityTimeout}.");
+                }
+
+                observed = current;
             }
         }
+
+        /// <summary>
+        /// Stops putting new streams on this connection without touching the streams it already carries.
+        /// </summary>
+        private void MarkUnresponsive()
+        {
+            lock (sync)
+            {
+                unresponsive = true;
+            }
+        }
+
+        private void OnReadProgress() => Interlocked.Increment(ref activity);
 
         /// <summary>
         /// Cancels a stream and tells the server about it. Best effort: the connection may already be gone.
@@ -374,7 +446,10 @@ namespace MVNet.Protocols.Http2
                     }
                 }
 
-                drained = IsDrainCompletedCore();
+                // A draining connection closes as soon as its last stream is done. A connection that stopped making
+                // progress is also closed at that point: it can never carry a new stream again, so keeping it open
+                // would only hold the socket and the read lease without serving anything.
+                drained = IsDrainCompletedCore() || (unresponsive && streams.Count == 0);
             }
 
             streamSlotSignal.Signal();
@@ -419,7 +494,10 @@ namespace MVNet.Protocols.Http2
                 return;
             }
 
-            TransportLease lease = await transport.AcquireWriteAsync(cancellationToken).ConfigureAwait(false);
+            // Closing the connection has to abort a write that is stuck on a peer which stopped reading, otherwise the
+            // writer would keep the socket alive forever.
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
+            TransportLease lease = await transport.AcquireWriteAsync(linked.Token).ConfigureAwait(false);
 
             using (lease)
             {
@@ -438,8 +516,8 @@ namespace MVNet.Protocols.Http2
 
                 try
                 {
-                    await lease.WriteAsync(pending, cancellationToken).ConfigureAwait(false);
-                    await lease.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await lease.WriteAsync(pending, linked.Token).ConfigureAwait(false);
+                    await lease.FlushAsync(linked.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -576,7 +654,7 @@ namespace MVNet.Protocols.Http2
             {
                 // The read lease is held for the whole lifetime of the connection: this is the single reader.
                 lease = await transport.AcquireReadAsync(lifetime.Token).ConfigureAwait(false);
-                var reader = new Http2FrameReader(lease);
+                var reader = new Http2FrameReader(lease, OnReadProgress);
 
                 while (true)
                 {
@@ -1414,7 +1492,7 @@ namespace MVNet.Protocols.Http2
             }
         }
 
-        private async Task WaitForSettingsAsync(CancellationToken cancellationToken)
+        private async Task WaitForSettingsAsync(TimeSpan inactivityTimeout, CancellationToken cancellationToken)
         {
             lock (sync)
             {
@@ -1424,7 +1502,12 @@ namespace MVNet.Protocols.Http2
                 }
             }
 
-            using var timeout = new CancellationTokenSource(SettingsTimeout);
+            // The SETTINGS frame is the first thing the server has to send, so waiting for it is bounded by the same
+            // inactivity timeout as any other response; the protocol's own safeguard only applies when the caller
+            // disabled the timeout.
+            TimeSpan wait = AsyncTimeouts.IsEnabled(inactivityTimeout) ? inactivityTimeout : SettingsTimeout;
+
+            using var timeout = new CancellationTokenSource(wait);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token, lifetime.Token);
 
             while (true)
@@ -1447,7 +1530,8 @@ namespace MVNet.Protocols.Http2
                                                          !cancellationToken.IsCancellationRequested &&
                                                          !lifetime.IsCancellationRequested)
                 {
-                    throw new TimeoutException("The server did not send its HTTP/2 SETTINGS frame in time.");
+                    throw new TimeoutException(
+                        $"The server did not send its HTTP/2 SETTINGS frame within {wait}.");
                 }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested &&
                                                          !cancellationToken.IsCancellationRequested)

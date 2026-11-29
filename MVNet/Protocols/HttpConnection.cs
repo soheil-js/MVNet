@@ -18,6 +18,7 @@ namespace MVNet.Protocols
         private readonly TcpClient tcpClient;
         private readonly NetworkStream networkStream;
         private readonly CoordinatedStream streamView;
+        private bool reusable;
         private int disposed;
 
         /// <summary>
@@ -61,8 +62,17 @@ namespace MVNet.Protocols
         /// Set by the protocol handler at the end of an exchange when the connection may be used for another
         /// request. HTTP/1.1 sets it after a complete, exactly framed response; HTTP/2 connections are
         /// multiplexed instead and never rely on this flag.
+        /// <para>
+        /// A connection whose transport faulted (an I/O operation timed out in the middle of a message) is never
+        /// reusable, whatever the handler recorded: the stream is no longer aligned with a message boundary, so the
+        /// pool has to close it instead of handing it to the next request.
+        /// </para>
         /// </summary>
-        internal bool IsReusable { get; set; }
+        internal bool IsReusable
+        {
+            get => reusable && !Transport.IsFaulted;
+            set => reusable = value;
+        }
 
         /// <summary>
         /// The multiplexed protocol state of this connection, when the negotiated protocol supports it.

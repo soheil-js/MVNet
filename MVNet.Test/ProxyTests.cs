@@ -85,9 +85,7 @@ namespace MVNet.Test
             TestAssert.Equal(7, body.Length, "body length");
         }
 
-        [Fact(Skip = "Known defect (audit F16): HttpProxyClient stops reading as soon as DataAvailable is false and " +
-                     "its timeout comes from the synchronous ReadTimeout, so a segmented CONNECT reply is misparsed. " +
-                     "Unskip when the CONNECT reply is read until the end of the header block.")]
+        [Fact]
         public async Task HttpConnectProxy_SplitHandshakeReply_IsHandled()
         {
             await using var target = new Http1TestServer();

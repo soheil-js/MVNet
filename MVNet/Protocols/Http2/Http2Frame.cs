@@ -66,13 +66,25 @@ namespace MVNet.Protocols.Http2
         public const int HeaderLength = 9;
 
         private readonly TransportLease lease;
+        private readonly Action? onProgress;
         private readonly byte[] header = new byte[HeaderLength];
 
-        public Http2FrameReader(TransportLease lease) => this.lease = lease;
+        /// <param name="lease">The read lease the connection-level reader holds for its whole lifetime.</param>
+        /// <param name="onProgress">
+        /// Called after every successful read, i.e. whenever the server made progress on the connection. It is what
+        /// lets the requests on a stalled connection notice that no bytes arrived, without turning their inactivity
+        /// timeout into a deadline for the whole response.
+        /// </param>
+        public Http2FrameReader(TransportLease lease, Action? onProgress = null)
+        {
+            this.lease = lease;
+            this.onProgress = onProgress;
+        }
 
         public async ValueTask<Http2Frame> ReadAsync(int maxPayloadLength, CancellationToken cancellationToken)
         {
             await lease.ReadExactlyAsync(header.AsMemory(), cancellationToken).ConfigureAwait(false);
+            onProgress?.Invoke();
 
             int length = (header[0] << 16) | (header[1] << 8) | header[2];
             var type = (Http2FrameType)header[3];
@@ -89,6 +101,7 @@ namespace MVNet.Protocols.Http2
             if (length > 0)
             {
                 await lease.ReadExactlyAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
+                onProgress?.Invoke();
             }
 
             return new Http2Frame(type, flags, streamId, payload);

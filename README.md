@@ -41,6 +41,33 @@ frame, a header block, a whole HTTP/1.1 response) and a write lease while it wri
 pending on the stream at the same time. Custom protocol handlers registered in `FetchClient.Protocols` should perform
 their I/O through it instead of using the raw stream.
 
+## Timeouts
+Three independent settings, each with one meaning:
+
+```csharp
+using FetchClient client = new FetchClient
+{
+    ConnectTimeout = TimeSpan.FromSeconds(5),      // establishing a connection: TCP + proxy handshake + TLS
+    ReadWriteTimeOut = TimeSpan.FromSeconds(10),   // inactivity: no progress at all for this long
+    RequestTimeout = Timeout.InfiniteTimeSpan      // disabled: an optional deadline for the whole request
+};
+```
+
+| Setting | Covers | Resets | Not covered |
+| --- | --- | --- | --- |
+| `ConnectTimeout` | Connecting to the proxy, the proxy handshake (CONNECT / SOCKS negotiation), the TCP connect, the TLS handshake, and waiting for the HTTP/2 `SETTINGS` frame. | — it is one period for the whole establishment. | Nothing after the connection exists. |
+| `ReadWriteTimeOut` | Every read and every write of the exchange (HTTP/1.1), and the wait for response frames of a stream (HTTP/2). | After every successful read or write, so a body that keeps arriving never times out. | The total duration of the response. |
+| `RequestTimeout` | The complete request: connection, handshakes, response body and redirects. | Never. | Nothing; this is the hard upper bound. |
+
+- `Timeout.InfiniteTimeSpan`, `TimeSpan.Zero` and negative values disable the corresponding timeout. Disabling all
+  three leaves only the caller's `CancellationToken` to end a request.
+- A timeout is reported as `TimeoutException`; cancelling the `CancellationToken` passed to `SendAsync` is reported as
+  `OperationCanceledException` with that token, so the two can never be confused.
+- A connection that timed out is never reused: an HTTP/1.1 connection is closed instead of being returned to the pool,
+  and an HTTP/2 connection stops receiving new streams (the streams it already carries keep running).
+- `ReadWriteTimeOut` is **not** a deadline. A server that delivers a body slowly, staying below the inactivity
+  timeout between chunks, is allowed to take as long as it needs; use `RequestTimeout` for a hard limit.
+
 ## Example
 ```csharp
 using MVNet;

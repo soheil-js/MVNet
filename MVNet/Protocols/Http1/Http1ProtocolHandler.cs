@@ -35,13 +35,18 @@ namespace MVNet.Protocols.Http1
 
             using var lease = await connection.Transport.AcquireExclusiveAsync(cancellationToken).ConfigureAwait(false);
 
+            // ReadWriteTimeout is an inactivity timeout, not a deadline for the whole exchange: it bounds how long a
+            // single read or write may wait for the peer to make progress, and every successful operation starts a
+            // new wait. The response therefore takes as long as the server needs, as long as it keeps sending.
+            var inactivityTimeout = options.ReadWriteTimeout;
+
             var buffer = await request.GetBytesAsync(cancellationToken).ConfigureAwait(false);
-            await lease.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
-            await lease.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await lease.WriteAsync(buffer, inactivityTimeout, cancellationToken).ConfigureAwait(false);
+            await lease.FlushAsync(inactivityTimeout, cancellationToken).ConfigureAwait(false);
 
             options.RawRequests?.Add(buffer);
 
-            var reader = new TransportReadBuffer(lease);
+            var reader = new TransportReadBuffer(lease, readTimeout: inactivityTimeout);
             var builder = new HttpResponseBuilder();
             var response = await builder
                 .GetResponseAsync(request, reader, options.ReadResponseContent, cancellationToken)

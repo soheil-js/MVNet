@@ -97,31 +97,49 @@ namespace MVNet
             return $"Proxy-Authorization: Basic {data}\r\n";
         }
 
-        private static async Task<HttpStatusCode> ReceiveResponseAsync(NetworkStream nStream, CancellationToken cancellationToken = default)
+        /// <summary>
+        /// Reads the CONNECT reply of the proxy.
+        /// <para>
+        /// The reply is read with asynchronous reads until the end of its header block, so a reply that arrives in
+        /// several TCP segments is reassembled correctly, and every read is bounded by <paramref name="cancellationToken"/>,
+        /// which carries the connect timeout. Neither <see cref="NetworkStream.ReadTimeout"/> nor
+        /// <see cref="NetworkStream.DataAvailable"/> is used: both only work for blocking socket calls and would make
+        /// the wait unbounded (or misparse a segmented reply) here.
+        /// </para>
+        /// </summary>
+        private static async Task<HttpStatusCode> ReceiveResponseAsync(NetworkStream nStream,
+            CancellationToken cancellationToken = default)
         {
-            var buffer = new byte[50];
+            const int maxReplySize = 64 * 1024;
+
+            var buffer = new byte[1024];
             var responseBuilder = new StringBuilder();
 
-            using var waitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(nStream.ReadTimeout));
-
-            while (!nStream.DataAvailable)
+            while (true)
             {
-                // Throw default exception if the operation was cancelled by the user
-                cancellationToken.ThrowIfCancellationRequested();
+                int bytesRead = await nStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
+                    .ConfigureAwait(false);
 
-                // Throw a custom exception if we timed out
-                if (waitCts.Token.IsCancellationRequested)
-                    throw new ProxyException("Timed out while waiting for data from proxy");
+                if (bytesRead == 0)
+                {
+                    throw new ProxyException(
+                        "The proxy closed the connection before its CONNECT reply was complete.");
+                }
 
-                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-            }
-
-            do
-            {
-                var bytesRead = await nStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
                 responseBuilder.Append(Encoding.ASCII.GetString(buffer, 0, bytesRead));
+
+                // The reply is only complete at the empty line that ends its header block. Waiting for it (instead of
+                // for "there is no more data right now") is what makes a segmented reply work.
+                if (responseBuilder.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                if (responseBuilder.Length > maxReplySize)
+                {
+                    throw new ProxyException("The CONNECT reply of the proxy is too large.");
+                }
             }
-            while (nStream.DataAvailable);
 
             var response = responseBuilder.ToString();
 

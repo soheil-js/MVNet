@@ -2,6 +2,7 @@
 using System.Security;
 using System.Net.Sockets;
 using System.Web;
+using MVNet.Helpers;
 
 namespace MVNet
 {
@@ -28,17 +29,33 @@ namespace MVNet
         /// </summary>
         /// <param name="destinationHost">The host you want to connect to</param>
         /// <param name="destinationPort">The port on which the host is listening</param>
+        /// <param name="receiveTimeout">
+        /// The synchronous receive timeout of the socket, or <see cref="Timeout.InfiniteTimeSpan"/>. It only affects
+        /// blocking socket calls; the asynchronous handshake is bounded by <paramref name="connectTimeout"/>.
+        /// </param>
+        /// <param name="sendTimeout">
+        /// The synchronous send timeout of the socket, or <see cref="Timeout.InfiniteTimeSpan"/>. It only affects
+        /// blocking socket calls.
+        /// </param>
+        /// <param name="connectTimeout">
+        /// The maximum time the complete establishment may take, or <see cref="Timeout.InfiniteTimeSpan"/> to disable
+        /// it. It covers the TCP connect <b>and</b> the proxy handshake (CONNECT or the SOCKS negotiation), so a proxy
+        /// that accepts the connection and then never answers cannot hang the caller. When it elapses the socket is
+        /// closed and <see cref="TimeoutException"/> is thrown; cancelling <paramref name="cancellationToken"/> is
+        /// reported as <see cref="OperationCanceledException"/> instead.
+        /// </param>
         /// <param name="cancellationToken">A token to cancel the connection attempt</param>
         /// <param name="tcpClient">A <see cref="TcpClient"/> instance (if null, a new one will be created)</param>
         /// <exception cref="ArgumentException">Value of <paramref name="destinationHost"/> is <see langword="null"/> or empty.</exception>
         /// <exception cref="ArgumentOutOfRangeException">Value of <paramref name="destinationPort"/> less than 1 or greater than 65535.</exception>
         /// <exception cref="ProxyException">Error while working with the proxy.</exception>
+        /// <exception cref="TimeoutException">The connection or the proxy handshake did not complete in time.</exception>
         public async Task<TcpClient> ConnectAsync(string destinationHost, int destinationPort, TimeSpan receiveTimeout, TimeSpan sendTimeout, TimeSpan connectTimeout, TcpClient? tcpClient, CancellationToken cancellationToken = default)
         {
             var client = tcpClient ?? new TcpClient()
             {
-                ReceiveTimeout = (int)receiveTimeout.TotalMilliseconds,
-                SendTimeout = (int)sendTimeout.TotalMilliseconds
+                ReceiveTimeout = ToSocketTimeout(receiveTimeout),
+                SendTimeout = ToSocketTimeout(sendTimeout)
             };
 
 
@@ -61,14 +78,33 @@ namespace MVNet
             }
             
 
+            // The same period bounds the TCP connect and the proxy handshake: a proxy that accepts the connection and
+            // then stops talking is a connection that was not established.
+            using var timeoutSource = AsyncTimeouts.IsEnabled(connectTimeout)
+                ? new CancellationTokenSource(connectTimeout)
+                : null;
+
+            using var linkedSource = timeoutSource is null
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
+
+            var token = linkedSource.Token;
+
             // Try to connect to the proxy (or directly to the server in the NoProxy case)
             try
             {
-                using var timeoutCts = new CancellationTokenSource(connectTimeout);
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
-                await client.ConnectAsync(host, port, linkedCts.Token).ConfigureAwait(false);
+                await client.ConnectAsync(host, port, token).ConfigureAwait(false);
 
-                await CreateConnectionAsync(client, destinationHost, destinationPort, cancellationToken).ConfigureAwait(false);
+                await CreateConnectionAsync(client, destinationHost, destinationPort, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                client.Close();
+
+                // The connect timeout elapsed: this is a timeout, not a cancellation the caller asked for.
+                throw new TimeoutException(
+                    $"The connection to the {(this is NoProxyClient ? "server" : "proxy-server")} was not established within {connectTimeout}.",
+                    ex);
             }
             catch (Exception ex)
             {
@@ -85,13 +121,26 @@ namespace MVNet
             return client;
         }
 
+        private static int ToSocketTimeout(TimeSpan timeout)
+        {
+            if (timeout == Timeout.InfiniteTimeSpan || timeout <= TimeSpan.Zero)
+            {
+                return Timeout.Infinite;
+            }
+
+            return (int)Math.Min(timeout.TotalMilliseconds, int.MaxValue);
+        }
+
         /// <summary>
         /// Proxy protocol specific connection.
         /// </summary>
         /// <param name="tcpClient">The <see cref="TcpClient"/> that can be used to connect to the proxy over TCP</param>
         /// <param name="destinationHost">The target host that the proxy needs to connect to</param>
         /// <param name="destinationPort">The target port that the proxy needs to connect to</param>
-        /// <param name="cancellationToken">A token to cancel operations</param>
+        /// <param name="cancellationToken">
+        /// A token to cancel operations. It also carries the connect timeout, so every asynchronous read and write of
+        /// the handshake is bounded by the same period as the TCP connect.
+        /// </param>
         protected virtual Task CreateConnectionAsync(TcpClient tcpClient, string destinationHost, int destinationPort,
             CancellationToken cancellationToken = default) => throw new NotImplementedException();
 

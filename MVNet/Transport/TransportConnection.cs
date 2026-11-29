@@ -24,6 +24,7 @@ namespace MVNet.Transport
         private readonly SemaphoreSlim writeGate = new(1, 1);
         private readonly CancellationTokenSource lifetime = new();
         private int disposed;
+        private int faulted;
 
         public TransportConnection(Stream stream)
         {
@@ -40,6 +41,22 @@ namespace MVNet.Transport
         /// Cancelled when the transport is disposed, so that pending waits can be aborted.
         /// </summary>
         public CancellationToken Closed => lifetime.Token;
+
+        /// <summary>
+        /// Whether an operation on this transport failed in a way that leaves the byte stream in an unknown state
+        /// (a read or write that stopped making progress and had to be cancelled).
+        /// <para>
+        /// A faulted transport must never be returned to the pool: the bytes that are still in flight cannot be
+        /// matched with a response any more.
+        /// </para>
+        /// </summary>
+        public bool IsFaulted => Volatile.Read(ref faulted) != 0;
+
+        /// <summary>
+        /// Records that the byte stream is no longer usable, for example because an I/O operation timed out and was
+        /// cancelled in the middle of a message.
+        /// </summary>
+        internal void MarkFaulted() => Interlocked.Exchange(ref faulted, 1);
 
         /// <summary>
         /// Acquires the exclusive read lock. The returned lease must be disposed to release it.

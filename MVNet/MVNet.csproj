@@ -25,6 +25,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="MVNet.Test" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="hpack" Version="1.5.1" />
     <PackageReference Include="System.IO.Pipelines" Version="11.0.0" />
   </ItemGroup>

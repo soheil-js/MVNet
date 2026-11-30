@@ -489,7 +489,10 @@ namespace MVNet
         {
             var body = new MemoryStream();
 
-            while (await reader.ReadMoreAsync(cancellationToken).ConfigureAwait(false))
+            // The first part of the body usually arrived together with the header block, so it is already buffered
+            // and has to be taken before reading more: a server that sends the whole response in one segment and
+            // then closes the connection never makes ReadMoreAsync return true.
+            do
             {
                 if (reader.Available == 0)
                 {
@@ -499,6 +502,7 @@ namespace MVNet
                 body.Write(reader.Memory.Span);
                 reader.Advance(reader.Available);
             }
+            while (await reader.ReadMoreAsync(cancellationToken).ConfigureAwait(false));
 
             // The end of a "read until close" body is the end of the connection, so it can never be reused.
             return (body, false);

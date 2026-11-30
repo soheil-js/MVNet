@@ -402,7 +402,9 @@ namespace MVNet
                 return true;
             }
 
-            bool connectionBroke = ex is IOException || ex is Http2Exception { IsConnectionError: true };
+            // A malformed response is deterministic: sending the same request again only repeats the violation.
+            // Connection level HTTP/2 errors are protocol violations of the peer for the same reason.
+            bool connectionBroke = ex is IOException && ex is not Http1ProtocolException;
 
             return connectionBroke && IsIdempotent(request.Method);
         }

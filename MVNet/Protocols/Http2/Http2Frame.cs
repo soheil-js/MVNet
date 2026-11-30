@@ -81,10 +81,31 @@ namespace MVNet.Protocols.Http2
             this.onProgress = onProgress;
         }
 
+        /// <summary>
+        /// Fills <paramref name="buffer"/> and reports progress after <b>every</b> read that returned bytes, not only
+        /// when the whole piece arrived. The inactivity timeout of the requests is driven by this callback, so a large
+        /// frame that arrives slowly but steadily (a throttled link) must keep it alive instead of being mistaken for
+        /// a peer that stopped talking.
+        /// </summary>
+        private async ValueTask ReadFullyAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            while (buffer.Length > 0)
+            {
+                int read = await lease.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+
+                if (read == 0)
+                {
+                    throw new EndOfStreamException("The connection was closed in the middle of an operation.");
+                }
+
+                onProgress?.Invoke();
+                buffer = buffer.Slice(read);
+            }
+        }
+
         public async ValueTask<Http2Frame> ReadAsync(int maxPayloadLength, CancellationToken cancellationToken)
         {
-            await lease.ReadExactlyAsync(header.AsMemory(), cancellationToken).ConfigureAwait(false);
-            onProgress?.Invoke();
+            await ReadFullyAsync(header.AsMemory(), cancellationToken).ConfigureAwait(false);
 
             int length = (header[0] << 16) | (header[1] << 8) | header[2];
             var type = (Http2FrameType)header[3];
@@ -100,8 +121,7 @@ namespace MVNet.Protocols.Http2
             var payload = length == 0 ? Array.Empty<byte>() : new byte[length];
             if (length > 0)
             {
-                await lease.ReadExactlyAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
-                onProgress?.Invoke();
+                await ReadFullyAsync(payload.AsMemory(), cancellationToken).ConfigureAwait(false);
             }
 
             return new Http2Frame(type, flags, streamId, payload);

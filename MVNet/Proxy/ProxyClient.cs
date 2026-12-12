@@ -59,6 +59,10 @@ namespace MVNet
             };
 
 
+            // Disable Nagle's algorithm (as System.Net.Http does). Otherwise small writes, such as the HTTP/2
+            // HEADERS frames of concurrent requests, can be held back until the peer acknowledges earlier data.
+            client.NoDelay = true;
+
             string host = string.Empty;
             int port = 0;
 

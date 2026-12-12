@@ -115,6 +115,16 @@ namespace MVNet.Protocols
         public int MaxConnectionsPerOrigin { get; set; } = 64;
 
         /// <summary>
+        /// How many HTTP/2 connections are used per origin. Requests are distributed over them round-robin.
+        /// <para>
+        /// The default (1) multiplexes everything over one connection, as browsers do. All streams then share one TCP
+        /// congestion window, so many large concurrent downloads can be slower than over separate connections; a
+        /// higher value trades additional handshakes for more parallel throughput.
+        /// </para>
+        /// </summary>
+        public int Http2ConnectionsPerOrigin { get; set; } = 1;
+
+        /// <summary>
         /// The maximum number of idle (reusable) connections kept per origin.
         /// </summary>
         public int MaxIdleConnectionsPerOrigin { get; set; } = 8;
@@ -136,13 +146,21 @@ namespace MVNet.Protocols
 
             var uri = request.Uri;
             var candidates = protocols.GetCandidates(request.Version, versionPolicy);
-            var origin = GetOrigin(uri);
+            var origin = GetOrigin(uri, 0);
 
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, origin.Closed);
             var token = linked.Token;
 
             bool mayUseHttp2 = candidates.Any(h => h.Version.Major >= 2);
             bool mayUseHttp1 = candidates.Any(h => h.Version.Major == 1);
+
+            // Every additional HTTP/2 connection lives in its own shard of the origin. An origin that turned out to
+            // speak only HTTP/1.1 stays in the first shard, so that MaxConnectionsPerOrigin keeps applying to it.
+            int shards = Http2ConnectionsPerOrigin;
+            if (mayUseHttp2 && shards > 1 && !origin.Http2Unavailable)
+            {
+                origin = GetOrigin(uri, (int)(origin.NextSequence() % (uint)shards));
+            }
 
             // 1. A multiplexed connection can serve this request without waiting for anything.
             if (mayUseHttp2 && origin.TryGetMultiplexed(out var multiplexed))
@@ -325,9 +343,9 @@ namespace MVNet.Protocols
             return null;
         }
 
-        private PooledOrigin GetOrigin(Uri uri)
+        private PooledOrigin GetOrigin(Uri uri, int shard)
         {
-            var key = OriginKey.From(uri);
+            var key = OriginKey.From(uri) with { Shard = shard };
 
             lock (sync)
             {
@@ -400,7 +418,7 @@ namespace MVNet.Protocols
             }
         }
 
-        private readonly record struct OriginKey(string Scheme, string Host, int Port)
+        private readonly record struct OriginKey(string Scheme, string Host, int Port, int Shard = 0)
         {
             public static OriginKey From(Uri uri)
                 => new(uri.Scheme.ToLowerInvariant(), uri.Host.ToLowerInvariant(), uri.Port);
@@ -425,6 +443,10 @@ namespace MVNet.Protocols
         {
             Slots = new SemaphoreSlim(maxConnections, maxConnections);
         }
+
+        private int sequence = -1;
+
+        public uint NextSequence() => unchecked((uint)Interlocked.Increment(ref sequence));
 
         public SemaphoreSlim Slots { get; }
 
